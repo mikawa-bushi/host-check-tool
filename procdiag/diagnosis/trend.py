@@ -597,9 +597,9 @@ def find_sustained_episodes(
     or an unsaturated bucket ends the current run.  A run qualifies as an
     episode only when it spans at least *min_consecutive* buckets.
 
-    Returns ``(start_ts, end_ts)`` for each qualifying episode.  Shared by
-    CPU-SINGLECORE-01 and CPU-SATURATION-01 so the run-detection state machine
-    lives in one place.
+    Returns ``(start_ts, end_ts)`` for each qualifying episode.  Called through
+    :func:`.episodes.sustained_minutes` by CPU-SINGLECORE-01, CPU-SATURATION-01
+    and IO-BOTTLENECK-01, so the run detection lives in one place.
     """
     episodes: list[tuple[float, float]] = []
     run_start: float | None = None

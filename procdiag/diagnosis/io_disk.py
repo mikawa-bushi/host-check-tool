@@ -20,6 +20,13 @@ Currently implements:
   comparing the latest ``dir_samples`` size for paths under ``/var/log/journal``
   to ``config.rules.journal_size_warn_gb``.  Not evaluated when no such path
   was measured (watching ``/var/log`` alone does not measure the journal).
+- **DISK-INODE-01**: Report a filesystem whose inodes are running out
+  (WARNING from 90% used, CRITICAL from 95%), or predict when they will from
+  the trend of ``inodes_used``, like DISK-FULL-01 does for bytes.
+  Filesystems without a fixed inode table (btrfs) are skipped.
+- **FS-READONLY-01**: Detect a filesystem that switched from read-write to
+  read-only while recording (CRITICAL), or a root filesystem that is
+  read-only for the whole window (WARNING).
 
 Design doc reference: §6.2 DISK-FULL-01 / DISK-GROWTH-01 / DISK-JOURNAL-01 /
 IO-BOTTLENECK-01.
@@ -62,12 +69,7 @@ _DISK_FULL_CRITICAL_DAYS: float = 7.0
 # recording, the 6 hours the other trend rules need by default.
 _MIN_TREND_HOURS: float = 6.0
 
-# IO-BOTTLENECK-01
-_IO_PSI_THRESHOLD: float = 30.0
-_IO_MIN_DURATION_MINUTES: float = 15.0
-
 # DISK-GROWTH-01
-_DISK_GROWTH_THRESHOLD_BYTES_PER_DAY: int = 100 * MiB  # 100 MB/day
 # A daily rate needs the complete scans of a directory to span this long.
 _DISK_GROWTH_MIN_SPAN_HOURS: float = 12.0
 
@@ -464,9 +466,8 @@ class IoBottleneckRule(Rule):
         "iotop -ao",
     ]
 
-    # Allow tests to override.
-    psi_threshold: float = _IO_PSI_THRESHOLD
-    min_duration_minutes: float = _IO_MIN_DURATION_MINUTES
+    psi_threshold: float = 30.0
+    min_duration_minutes: float = 15.0
     top_n: int = 5
     positive_tunables = ("top_n",)
 
@@ -651,8 +652,7 @@ class DiskGrowthRule(Rule):
         "du -sh /* | sort -rh | head -20",
     ]
 
-    # Allow tests to override.
-    threshold_bytes_per_day: int = _DISK_GROWTH_THRESHOLD_BYTES_PER_DAY
+    threshold_bytes_per_day: int = 100 * MiB  # 100 MB/day
     warn_multiplier: float = 2.0
 
     def missing_rows(self, store: "Storage", window: Window) -> tuple[str, ...]:
@@ -1013,12 +1013,13 @@ class DiskInodeRule(Rule):
                 days_left is not None and days_left <= self.critical_days
             )
             bytes_pct = last["used"] / last["total"] * 100.0 if last["total"] else None
+            shown_pct = _shown_pct(used_pct, self.warning_pct, self.critical_pct)
             evidence = {
                 "mountpoint": mountpoint,
                 "also_mounted_at": also_at,
                 "inodes_used": used,
                 "inodes_total": total,
-                "used_pct": _shown_pct(used_pct, self.warning_pct, self.critical_pct),
+                "used_pct": shown_pct,
                 "bytes_used_pct": (
                     _shown_pct(bytes_pct, *self._bytes_levels)
                     if bytes_pct is not None
@@ -1027,7 +1028,6 @@ class DiskInodeRule(Rule):
                 "days_left": days_left,
                 "warning_pct": self.warning_pct,
             }
-            shown_pct = _shown_pct(used_pct, self.warning_pct, self.critical_pct)
             summary = (
                 f"{mountpoint}: inode 使用率 {shown_pct:.1f}%"
                 + (f" (約 {days_left:.1f}日で枯渇)" if days_left is not None else "")

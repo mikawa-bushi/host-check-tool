@@ -63,17 +63,6 @@ from .trend import (
 if TYPE_CHECKING:
     from ..storage import Storage
 
-# ---------------------------------------------------------------------------
-# Thresholds — exposed as class attributes so tests can inject alternatives
-# ---------------------------------------------------------------------------
-
-# Minimum slope (MB/h) to emit a WARNING.
-_MEM_LEAK_SLOPE_WARNING_MB_H: float = 1.0
-# Minimum slope (MB/h) to escalate to CRITICAL.
-_MEM_LEAK_SLOPE_CRITICAL_MB_H: float = 50.0
-# Minimum R² for the regression to be considered reliable.
-_MEM_LEAK_MIN_R2: float = 0.9
-
 # PSS-based confidence promotion / demotion (EXT-02): needs this many PSS
 # samples; a PSS slope above HIGH confirms the leak, one at/below FLAT
 # suggests the RSS growth is shared memory / page cache instead.
@@ -158,10 +147,12 @@ class MemLeakRule(MeasuredRule):
         "smem -P <name>",
     ]
 
-    # Allow tests to override thresholds on the class.
-    slope_warning_mb_h: float = _MEM_LEAK_SLOPE_WARNING_MB_H
-    slope_critical_mb_h: float = _MEM_LEAK_SLOPE_CRITICAL_MB_H
-    min_r2: float = _MEM_LEAK_MIN_R2
+    # Minimum slope (MB/h) to emit a WARNING.
+    slope_warning_mb_h: float = 1.0
+    # Minimum slope (MB/h) to escalate to CRITICAL.
+    slope_critical_mb_h: float = 50.0
+    # Minimum R² for the regression to be considered reliable.
+    min_r2: float = 0.9
 
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
         return fit_shortfall_hours(store, window, ("proc_rollup_1m", "ts_min"))
@@ -306,26 +297,12 @@ class MemLeakRule(MeasuredRule):
 
 
 # ---------------------------------------------------------------------------
-# Thresholds for MEM-PRESSURE-01
+# MEM-PRESSURE-01
 # ---------------------------------------------------------------------------
 
-_MEM_PRESSURE_PSI_THRESHOLD: float = (
-    5.0  # psi_mem_max > this value is a pressure minute
-)
-# A local day counts as observed only when it has this many hours of PSI rows,
-# so the slivers at the edges of a recording are not days.
-_MEM_PRESSURE_MIN_DAY_HOURS: float = 6.0
-# Consecutive pressure minutes for a sustained run: chronic pressure lasts, a
-# blip or scattered minutes do not.
-_MEM_PRESSURE_MIN_MINUTES: int = 10
 # Runs closer than this are one occurrence of pressure: a run broken by a dip or
 # a missing row, or one bad night made of several runs.
 _MEM_PRESSURE_OCCURRENCE_GAP_HOURS: float = 6.0
-# Swap-out within a minute of an occurrence's runs (a stray page is not).
-_MEM_PRESSURE_MIN_SWAP_OUT: int = MiB
-# Pressure days needed, and the share of the observed days they must be.
-_MEM_PRESSURE_MIN_DAYS: int = 2
-_MEM_PRESSURE_MIN_RECURRENCE: float = 0.6
 _DAY_MINUTES = 24 * 60
 
 
@@ -483,12 +460,18 @@ class MemPressureRule(Rule):
         "cat /proc/pressure/memory",
     ]
 
-    psi_threshold: float = _MEM_PRESSURE_PSI_THRESHOLD
-    min_recurrence_fraction: float = _MEM_PRESSURE_MIN_RECURRENCE
-    min_day_observed_hours: float = _MEM_PRESSURE_MIN_DAY_HOURS
-    min_pressure_minutes: int = _MEM_PRESSURE_MIN_MINUTES
-    min_swap_out_bytes: int = _MEM_PRESSURE_MIN_SWAP_OUT
-    min_pressure_days: int = _MEM_PRESSURE_MIN_DAYS
+    psi_threshold: float = 5.0  # psi_mem_max > this value is a pressure minute
+    # Pressure days needed, and the share of the observed days they must be.
+    min_pressure_days: int = 2
+    min_recurrence_fraction: float = 0.6
+    # A local day counts as observed only when it has this many hours of PSI
+    # rows, so the slivers at the edges of a recording are not days.
+    min_day_observed_hours: float = 6.0
+    # Consecutive pressure minutes for a sustained run: chronic pressure lasts,
+    # a blip or scattered minutes do not.
+    min_pressure_minutes: int = 10
+    # Swap-out within a minute of an occurrence's runs (a stray page is not).
+    min_swap_out_bytes: int = MiB
 
     def _pressure(self, rollup_rows: Iterable[Mapping[str, Any]]) -> _Pressure:
         """Find the occurrences on the whole timeline, then the days they make."""
@@ -708,11 +691,9 @@ class MemPressureRule(Rule):
 
 
 # ---------------------------------------------------------------------------
-# Thresholds for SWAP-THRASH-01
+# SWAP-THRASH-01
 # ---------------------------------------------------------------------------
 
-_SWAP_THRASH_MIN_SWAP_IN: int = 1  # any swap-in activity
-_SWAP_THRASH_MIN_SWAP_OUT: int = 1  # any swap-out activity
 # Thrash samples further apart than this belong to different episodes.
 _SWAP_THRASH_EPISODE_GAP_SECONDS: float = 300.0
 
@@ -759,14 +740,6 @@ class SwapThrashRule(Rule):
             since=window.start_ts,
             until=window.end_ts,
         )
-        if not raw_rows:
-            return []
-
-        # Detect PSI absence: if all psi_mem_full10 values are None, stay silent.
-        all_psi_none = all(r["psi_mem_full10"] is None for r in raw_rows)
-        if all_psi_none:
-            return []
-
         thrash_rows = [
             r
             for r in raw_rows
@@ -789,10 +762,10 @@ class SwapThrashRule(Rule):
         first = prev = thrash_rows[0]["ts"]
         for row in thrash_rows[1:]:
             if row["ts"] - prev > _SWAP_THRASH_EPISODE_GAP_SECONDS:
-                episode_minutes.append(max(1, round((prev - first) / 60.0) + 1))
+                episode_minutes.append(round((prev - first) / 60.0) + 1)
                 first = row["ts"]
             prev = row["ts"]
-        episode_minutes.append(max(1, round((prev - first) / 60.0) + 1))
+        episode_minutes.append(round((prev - first) / 60.0) + 1)
         duration_minutes = sum(episode_minutes)
         episode_count = len(episode_minutes)
 

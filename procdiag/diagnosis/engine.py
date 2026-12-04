@@ -441,7 +441,7 @@ class Engine:
             if isinstance(rule, MeasuredRule):
                 measurements[rule.rule_id] = measured
 
-            if self.verbose and found:
+            if self.verbose:
                 for f in found:
                     reasoning.append(
                         f"{f.rule_id} [{f.severity.value}] {f.subject}: {f.summary}"
