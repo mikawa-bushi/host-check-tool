@@ -957,7 +957,7 @@ class Storage:
         )
 
         # --- cg_rollup_1m (SQL aggregation) ---
-        # An all-NULL group sums its deltas to 0, while mem AVG/MAX stay NULL.
+        # SQL SUM of an all-NULL group is NULL, not 0.
         self.conn.execute(
             "INSERT OR REPLACE INTO cg_rollup_1m "
             "(ts_min, cg_id, cpu_usec_sum, mem_avg, mem_max, "
@@ -1099,7 +1099,6 @@ class Storage:
             logger.warning("DBサイズガード: イベント記録失敗 (%s): %s", kind, exc)
 
     def _free_bytes(self) -> int:
-        """Free space on the DB's disk, 0 when it cannot be read."""
         try:
             return shutil.disk_usage(self.path.parent).free
         except OSError:
@@ -1968,10 +1967,6 @@ class Storage:
 def _window_filter(
     ts_col: Optional[str], since: Optional[float], until: Optional[float]
 ) -> Tuple[str, List[Any]]:
-    """``AND`` terms keeping *ts_col* in ``[since, until]``, and their parameters.
-
-    A bound that is ``None`` adds no term.
-    """
     sql = ""
     params: List[Any] = []
     if since is not None:
@@ -1986,7 +1981,6 @@ def _window_filter(
 def _span(
     bounds: Iterable[Optional[Tuple[float, float]]],
 ) -> Optional[Tuple[float, float]]:
-    """The ``(lo, hi)`` covering every non-``None`` pair, ``None`` when there is none."""
     found = [pair for pair in bounds if pair is not None]
     if not found:
         return None
