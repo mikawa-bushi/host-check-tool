@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 COMPARE_FORMAT = "procdiag-compare/1"
 MATERIAL_CHANGE = 0.2
+_MINUTE_IN_HOURS = 1 / 60
 
 _SEVERITY_RANK = {Severity.INFO: 0, Severity.WARNING: 1, Severity.CRITICAL: 2}
 
@@ -363,18 +364,13 @@ class Evaluated:
 
 
 def raw_hours_in(store: Storage, window: Window) -> float:
-    """The hours of *window* that still have raw samples, not only rollups."""
     raw = store.time_bounds("sys_samples", window.start_ts, window.end_ts)
     return window.observed_hours_between(*raw) if raw else 0.0
 
 
 def partial_raw_rules(diag: Diagnosis, window: Window, raw_hours: float) -> list[str]:
-    """The rules *diag* ran on raw rows, when those cover only part of *window*.
-
-    Empty when the raw rows cover the whole window (to the minute) or none of it,
-    so an empty list also means "no note".
-    """
-    if not 0 < raw_hours < window.observed_hours - 1 / 60:
+    """Empty unless the raw rows cover part, not all, of *window*."""
+    if not 0 < raw_hours < window.observed_hours - _MINUTE_IN_HOURS:
         return []
     return [
         rid

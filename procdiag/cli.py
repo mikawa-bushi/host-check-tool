@@ -67,7 +67,6 @@ def _fail(message: str) -> NoReturn:
 
 
 def _db_missing(path: object) -> NoReturn:
-    """Exit (code 4): there is no DB file at *path*."""
     _fail(
         f"DB ファイルが見つかりません: {path}\n先に procdiag record を実行してください。"
     )
@@ -480,11 +479,7 @@ def _host_label(cfg: ProcdiagConfig) -> str:
 
 
 def _exit_code(diag: Diagnosis, *, exit_zero_on_info: bool = False) -> int:
-    """The documented ``check`` exit code for the verdict the report states.
-
-    Nothing recorded (3) stays apart from "all clear" (0), so that CI can tell
-    them apart; ``exit_zero_on_info`` lets CI pass on info-only findings.
-    """
+    """Nothing recorded exits 3, not 0, so that CI can tell it from "all clear"."""
     from .report import Outcome, outcome_of
 
     return {

@@ -458,7 +458,6 @@ class Outcome(Enum):
 
 
 def outcome_of(diag: Diagnosis) -> Outcome:
-    """The verdict on *diag* that the report states and the exit code follows."""
     if any(f.severity in (Severity.WARNING, Severity.CRITICAL) for f in diag.findings):
         return Outcome.PROBLEMS
     if diag.findings:

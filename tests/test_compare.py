@@ -381,15 +381,14 @@ class TestNotesAndExitCodes:
     @pytest.mark.parametrize(
         "raw_hours, noted",
         [
-            (0.0, False),
-            (168.0, False),
-            (168.0 - 0.5 / 60, False),
-            (168.0 - 1 / 60, False),
-            (168.0 - 2 / 60, True),
+            pytest.param(0.0, False, id="no-raw-rows"),
+            pytest.param(168.0, False, id="raw-rows-throughout"),
+            pytest.param(168.0 - 0.5 / 60, False, id="half-a-minute-short"),
+            pytest.param(168.0 - 1 / 60, False, id="one-minute-short"),
+            pytest.param(168.0 - 2 / 60, True, id="two-minutes-short"),
         ],
     )
     def test_raw_coverage_is_noted_only_when_partial(self, raw_hours, noted):
-        # No raw rows at all, or raw rows up to the last minute, is not partial.
         before = _diag(evaluated=["MEM-LEAK-01", "CPU-SATURATION-01"])
         cmp = _compare(before, _diag(), b={"raw_hours": raw_hours})
         kinds = [n.kind for n in cmp.notes]
