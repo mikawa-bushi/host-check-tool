@@ -131,16 +131,16 @@ def _output_problem(path: Path, *, make_parents: bool = False) -> Optional[str]:
     With *make_parents* a folder that does not exist yet is fine as long as the
     nearest one that does can be written.
     """
-    if path.is_dir():
+    if os.path.isdir(path):
         return "ディレクトリです。ファイル名まで指定してください"
-    if path.exists():
+    if os.path.exists(path):
         if os.access(path, os.W_OK):
             return None
         return _READ_ONLY_MOUNT if read_only_filesystem(path) else "書き込めません"
     folder = path.parent
-    while make_parents and not folder.exists():
+    while make_parents and not os.path.exists(folder):
         folder = folder.parent
-    if not folder.is_dir():
+    if not os.path.isdir(folder):
         return f"フォルダ {folder} がありません"
     if not os.access(folder, os.W_OK | os.X_OK):
         if read_only_filesystem(folder):
@@ -609,7 +609,7 @@ def init(dir: str) -> None:
     target = Path(dir)
     config_path = target / "config.py"
     data_dir = target / "data"
-    if target.exists() and not target.is_dir():
+    if os.path.exists(target) and not os.path.isdir(target):
         _fail(f"作成先がディレクトリではありません: {target}")
 
     try:
@@ -1102,7 +1102,7 @@ def compare(
             else (request.db,)
         )
         for path in paths:
-            if not path.exists():
+            if not os.path.exists(path):
                 click.echo(_DB_MISSING_MSG.format(db=path), err=True)
                 sys.exit(_EXIT_USAGE)
         with _db_guard(*paths):
