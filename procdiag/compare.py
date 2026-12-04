@@ -368,10 +368,11 @@ def raw_hours_in(store: Storage, window: Window) -> float:
     return window.observed_hours_between(*raw) if raw else 0.0
 
 
-def raw_only_rules(diag: Diagnosis, window: Window, raw_hours: float) -> list[str]:
-    """The rules *diag* ran on raw rows when those cover only part of *window*.
+def partial_raw_rules(diag: Diagnosis, window: Window, raw_hours: float) -> list[str]:
+    """The rules *diag* ran on raw rows, when those cover only part of *window*.
 
-    Empty when the raw rows cover the whole window (to the minute) or none of it.
+    Empty when the raw rows cover the whole window (to the minute) or none of it,
+    so an empty list also means "no note".
     """
     if not 0 < raw_hours < window.observed_hours - 1 / 60:
         return []
@@ -742,7 +743,7 @@ def _note_list(before: Side, after: Side, *, has_rows: bool) -> list[Note]:
         res = side.result
         if res is None:
             continue
-        raw_rules = raw_only_rules(res.diagnosis, res.window, res.raw_hours)
+        raw_rules = partial_raw_rules(res.diagnosis, res.window, res.raw_hours)
         if raw_rules:
             notes.append(
                 Note(

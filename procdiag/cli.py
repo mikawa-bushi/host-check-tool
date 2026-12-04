@@ -66,12 +66,11 @@ def _fail(message: str) -> NoReturn:
     sys.exit(_EXIT_USAGE)
 
 
-def _require_db(path: object) -> None:
-    """Exit (code 4) when there is no DB file at *path*."""
-    if not os.path.exists(path):
-        _fail(
-            f"DB ファイルが見つかりません: {path}\n先に procdiag record を実行してください。"
-        )
+def _db_missing(path: object) -> NoReturn:
+    """Exit (code 4): there is no DB file at *path*."""
+    _fail(
+        f"DB ファイルが見つかりません: {path}\n先に procdiag record を実行してください。"
+    )
 
 
 def _reason(exc: OSError) -> str:
@@ -293,7 +292,8 @@ def _ensure_db_and_config(
     instead of overloading the diagnosis code 1.
     """
     cfg = _load_config(config_path, db_path)
-    _require_db(cfg.db_path)
+    if not os.path.exists(cfg.db_path):
+        _db_missing(cfg.db_path)
     return cfg, cfg.db_path
 
 
@@ -358,7 +358,7 @@ def _local_minute(ts: float) -> str:
 
 def _period_notes(store: "Storage", diag: Diagnosis, *, chosen: bool) -> list[str]:
     """Say what the diagnosed period leaves out, for the quality notes."""
-    from .compare import raw_hours_in, raw_only_rules
+    from .compare import partial_raw_rules, raw_hours_in
 
     window = diag.window
     if window is None:
@@ -374,7 +374,7 @@ def _period_notes(store: "Storage", diag: Diagnosis, *, chosen: bool) -> list[st
             "指定してください (期間が長いほど時間とメモリを使います)。"
         )
     raw_hours = raw_hours_in(store, window)
-    raw_rules = raw_only_rules(diag, window, raw_hours)
+    raw_rules = partial_raw_rules(diag, window, raw_hours)
     if raw_rules:
         notes.append(
             f"期間 {hours:.1f} 時間のうち生データがあるのは"
@@ -482,16 +482,19 @@ def _host_label(cfg: ProcdiagConfig) -> str:
 def _exit_code(diag: Diagnosis, *, exit_zero_on_info: bool = False) -> int:
     """The documented ``check`` exit code for the verdict the report states.
 
-    1=critical or warning / 2=info-only findings (0 with ``exit_zero_on_info``,
-    for CI) / 3=nothing recorded, so that CI can tell it from "all clear" / 0.
+    Nothing recorded (3) stays apart from "all clear" (0), so that CI can tell
+    them apart; ``exit_zero_on_info`` lets CI pass on info-only findings.
     """
     from .report import Outcome, outcome_of
 
-    outcome = outcome_of(diag)
-    if outcome is Outcome.INFO_ONLY and exit_zero_on_info:
-        return 0
-    codes = {Outcome.PROBLEMS: 1, Outcome.INFO_ONLY: 2, Outcome.NO_DATA: _EXIT_NO_DATA}
-    return codes.get(outcome, 0)
+    return {
+        Outcome.PROBLEMS: 1,
+        Outcome.INFO_ONLY: 0 if exit_zero_on_info else 2,
+        Outcome.NO_DATA: _EXIT_NO_DATA,
+        Outcome.NOT_EVALUATED: 0,
+        Outcome.PARTIAL: 0,
+        Outcome.CLEAR: 0,
+    }[outcome_of(diag)]
 
 
 # ---------------------------------------------------------------------------
@@ -1077,7 +1080,8 @@ def compare(
             else (request.db,)
         )
         for path in paths:
-            _require_db(path)
+            if not path.exists():
+                _db_missing(path)
         with _db_guard(*paths):
             result = run_compare(
                 cfg, request, only=only_ids, skip=skip_ids, verbose=verbose

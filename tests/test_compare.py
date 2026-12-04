@@ -384,6 +384,7 @@ class TestNotesAndExitCodes:
             (0.0, False),
             (168.0, False),
             (168.0 - 0.5 / 60, False),
+            (168.0 - 1 / 60, False),
             (168.0 - 2 / 60, True),
         ],
     )
