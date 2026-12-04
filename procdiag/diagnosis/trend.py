@@ -628,6 +628,7 @@ def find_sustained_episodes(
     """
     ordered = sorted(samples, key=lambda s: s[0])
     saturated = [i for i, (_, _, is_saturated) in enumerate(ordered) if is_saturated]
+    # Indexes one apart: no unsaturated sample lies between the two.
     runs = split_runs(
         saturated,
         lambda a, b: b == a + 1 and ordered[b][0] - ordered[a][0] <= max_gap_seconds,

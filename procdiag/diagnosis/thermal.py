@@ -86,6 +86,7 @@ class ThermalThrottleRule(Rule):
     def _runs(self, rows, joined: list[bool]) -> list[list[int]]:
         """Indexes of each stretch of hot and slow *rows* that follow one another."""
         hot = [i for i, row in enumerate(rows) if self._hot_and_slow(row)]
+        # Indexes one apart: no row that is not hot and slow lies between the two.
         return split_runs(hot, lambda a, b: b == a + 1 and joined[a])
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:

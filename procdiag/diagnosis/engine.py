@@ -338,6 +338,7 @@ class Engine:
         uncovered: list[UncoveredRule] = []
         measurements: dict[str, list[Measurement]] = {}
         config_notes: list[str] = []
+        unjudged: list[str] = []
         unjudged_parts: dict[str, tuple[str, ...]] = {}
         coverage_cache: dict[tuple[str, str], bool] = {}
         unobserved = (
@@ -352,7 +353,9 @@ class Engine:
             )
             uncovered.append(gap)
 
-        def too_short(rule: Rule, why: str, required: float, remaining: float) -> None:
+        def too_short(
+            rule: Rule, why: str, *, required: float, remaining: float
+        ) -> None:
             reasoning.append(f"{rule.rule_id}: {why}")
             skipped.append(
                 SkippedRule(
@@ -371,8 +374,8 @@ class Engine:
                     rule,
                     "観測時間不足のためスキップ "
                     f"({observed_hours:.1f}h < {eff_min:.1f}h)",
-                    eff_min,
-                    max(eff_min - observed_hours, 0.1),
+                    required=eff_min,
+                    remaining=max(eff_min - observed_hours, 0.1),
                 )
                 continue
             gap = self._coverage_gap(store, rule, window, coverage_cache, unobserved)
@@ -399,8 +402,8 @@ class Engine:
                         rule,
                         "判定に必要な観測が足りないためスキップ "
                         f"(あと {shortfall:.1f}h)",
-                        observed_hours + shortfall,
-                        shortfall,
+                        required=observed_hours + shortfall,
+                        remaining=shortfall,
                     )
                     continue
                 if isinstance(rule, MeasuredRule):
@@ -411,6 +414,7 @@ class Engine:
                 notes = rule.coverage_notes(store, window)
                 if notes:
                     unjudged_parts[rule.rule_id] = notes
+                unjudged.extend(notes)
                 pending = rule.pending_parts(store, window)
                 if pending:
                     waits = "、".join(
@@ -472,7 +476,7 @@ class Engine:
             window,
             events_in_window=has_data,
             unobserved=unobserved,
-            unjudged=[note for notes in unjudged_parts.values() for note in notes],
+            unjudged=unjudged,
         )
         quality.notes[:0] = load_problems
         quality.notes.extend(config_notes)
@@ -651,9 +655,9 @@ class Engine:
         )
         logged_until = None if until is None else store.events_end(until)
 
-        def events(kind: str, until: Optional[float] = until) -> list:
+        def events(kind: str, *, end: Optional[float] = until) -> list:
             return store.rows(
-                "ops_events", since=since, until=until, where=f"kind = '{kind}'"
+                "ops_events", since=since, until=end, where=f"kind = '{kind}'"
             )
 
         # Gap total: the holes, plus the delay seconds of each gap event
@@ -681,7 +685,7 @@ class Engine:
                 f"io_counters 欠損率 {missing_io_pct:.0%} — "
                 "非 root 実行のため他ユーザープロセスの I/O が読めません"
             )
-        notes.extend(r["detail"] for r in events("data_lost", until=logged_until))
+        notes.extend(r["detail"] for r in events("data_lost", end=logged_until))
         if window.holes:
             notes.append(holes_note(window.holes))
         future = store.future_bounds()
