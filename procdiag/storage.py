@@ -1415,13 +1415,9 @@ class Storage:
         if subject_col is not None and subject is not None:
             q += f" AND {subject_col} = ?"
             params.append(subject)
-        if since is not None:
-            q += f" AND {ts_col} >= ?"
-            params.append(since)
-        if until is not None:
-            q += f" AND {ts_col} <= ?"
-            params.append(until)
-        q += f" ORDER BY {ts_col}"
+        window, window_params = _window_filter(ts_col, since, until)
+        q += f"{window} ORDER BY {ts_col}"
+        params += window_params
 
         return [(r[0], r[1]) for r in self.conn.execute(q, params)]
 
@@ -1456,15 +1452,8 @@ class Storage:
             raise ValueError(
                 f"テーブル {table} には時刻列がないため since/until は使えません"
             )
-        conditions = "1=1"
-        p: List[Any] = []
-
-        if since is not None:
-            conditions += f" AND {ts_col} >= ?"
-            p.append(since)
-        if until is not None:
-            conditions += f" AND {ts_col} <= ?"
-            p.append(until)
+        window, p = _window_filter(ts_col, since, until)
+        conditions = "1=1" + window
         if where:
             conditions += f" AND ({where})"
             p.extend(params)
@@ -1520,17 +1509,11 @@ class Storage:
         window detection) never materialise a long recording into Python.
         """
         ts_col = _ts_column(table)
+        window, params = _window_filter(ts_col, since, until)
         q = (
             f"SELECT MIN({ts_col}) AS lo, MAX({ts_col}) AS hi"
-            f" FROM {self._source(table)} WHERE 1=1"
+            f" FROM {self._source(table)} WHERE 1=1{window}"
         )
-        params: List[Any] = []
-        if since is not None:
-            q += f" AND {ts_col} >= ?"
-            params.append(since)
-        if until is not None:
-            q += f" AND {ts_col} <= ?"
-            params.append(until)
         if before is not None:
             q += f" AND {ts_col} < ?"
             params.append(before)
@@ -1546,18 +1529,12 @@ class Storage:
 
         Both are ``None`` when no sample carries a ``self_cpu`` value.
         """
-        q = (
+        window, params = _window_filter("ts", since, until)
+        row = self.conn.execute(
             "SELECT AVG(self_cpu) AS avg, MAX(self_cpu) AS max FROM sys_samples "
-            "WHERE self_cpu IS NOT NULL"
-        )
-        params: List[Any] = []
-        if since is not None:
-            q += " AND ts >= ?"
-            params.append(since)
-        if until is not None:
-            q += " AND ts <= ?"
-            params.append(until)
-        row = self.conn.execute(q, params).fetchone()
+            "WHERE self_cpu IS NOT NULL" + window,
+            params,
+        ).fetchone()
         return row["avg"], row["max"]
 
     def missing_io_ratio(self, since: float, until: float) -> Optional[float]:
@@ -1730,15 +1707,10 @@ class Storage:
         """
         horizon = _clock_horizon()
         before = horizon if before is None else min(before, horizon)
-        found = [
-            bounds
+        return _span(
+            self.time_bounds(table, since, until, before=before)
             for table in ("sys_samples", "sys_rollup_1m")
-            if (bounds := self.time_bounds(table, since, until, before=before))
-            is not None
-        ]
-        if not found:
-            return None
-        return min(lo for lo, _ in found), max(hi for _, hi in found)
+        )
 
     def events_end(self, until: float) -> float:
         """Where a window ending at *until* stops reading event rows.
@@ -1762,14 +1734,10 @@ class Storage:
         boot), so no window includes them.
         """
         horizon = _clock_horizon()
-        found = [
-            bounds
+        return _span(
+            self.time_bounds(table, since=horizon)
             for table in ("sys_samples", "sys_rollup_1m")
-            if (bounds := self.time_bounds(table, since=horizon)) is not None
-        ]
-        if not found:
-            return None
-        return min(lo for lo, _ in found), max(hi for _, hi in found)
+        )
 
     def system_holes(
         self, since: float, until: float, *, longer_than: float
@@ -1994,6 +1962,34 @@ class Storage:
 # ---------------------------------------------------------------------------
 # Module-level pure helpers
 # ---------------------------------------------------------------------------
+
+
+def _window_filter(
+    ts_col: Optional[str], since: Optional[float], until: Optional[float]
+) -> Tuple[str, List[Any]]:
+    """``AND`` terms keeping *ts_col* in ``[since, until]``, and their parameters.
+
+    A bound that is ``None`` adds no term.
+    """
+    sql = ""
+    params: List[Any] = []
+    if since is not None:
+        sql += f" AND {ts_col} >= ?"
+        params.append(since)
+    if until is not None:
+        sql += f" AND {ts_col} <= ?"
+        params.append(until)
+    return sql, params
+
+
+def _span(
+    bounds: Iterable[Optional[Tuple[float, float]]],
+) -> Optional[Tuple[float, float]]:
+    """The ``(lo, hi)`` covering every non-``None`` pair, ``None`` when there is none."""
+    found = [pair for pair in bounds if pair is not None]
+    if not found:
+        return None
+    return min(lo for lo, _ in found), max(hi for _, hi in found)
 
 
 def _minute(ts: float) -> float:
