@@ -905,47 +905,42 @@ class Storage:
             (watermark, current_minute_floor),
         ).fetchall()
 
-        if sys_rows:
-            # Group by minute bucket
-            minute_buckets: Dict[float, List[sqlite3.Row]] = defaultdict(list)
-            for row in sys_rows:
-                bucket = int(row["ts"] / 60) * 60.0
-                minute_buckets[bucket].append(row)
+        minute_buckets: Dict[float, List[sqlite3.Row]] = defaultdict(list)
+        for row in sys_rows:
+            minute_buckets[_minute(row["ts"])].append(row)
 
-            # sys_rollup_1m needs a p95, which SQLite cannot aggregate, so this
-            # one table is rolled up in Python (it is 1 row/s — small).
-            for bucket, rows in minute_buckets.items():
-                cpu_vals = _non_null(rows, "cpu_total")
-                mem_vals = _non_null(rows, "mem_used")
-                swap_out = _non_null(rows, "swap_out")
-                mem_avg = _avg(mem_vals)
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO sys_rollup_1m "
-                    "(ts_min, cpu_avg, cpu_max, cpu_p95, cpu_max_core_max, "
-                    " mem_used_avg, mem_used_max, psi_cpu_max, psi_mem_max, "
-                    " psi_io_max, swap_out_sum) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        bucket,
-                        _avg(cpu_vals),
-                        _max(cpu_vals),
-                        _p95(cpu_vals),
-                        _max(_non_null(rows, "cpu_max_core")),
-                        int(mem_avg) if mem_avg is not None else None,
-                        _max(mem_vals),
-                        _max(_non_null(rows, "psi_cpu_some10")),
-                        _max(_non_null(rows, "psi_mem_some10")),
-                        _max(_non_null(rows, "psi_io_some10")),
-                        sum(swap_out) if swap_out else None,
-                    ),
-                )
+        # sys_rollup_1m needs a p95, which SQLite cannot aggregate, so this
+        # one table is rolled up in Python (it is 1 row/s — small).
+        for bucket, rows in minute_buckets.items():
+            cpu_vals = _non_null(rows, "cpu_total")
+            mem_vals = _non_null(rows, "mem_used")
+            swap_out = _non_null(rows, "swap_out")
+            mem_avg = _avg(mem_vals)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO sys_rollup_1m "
+                "(ts_min, cpu_avg, cpu_max, cpu_p95, cpu_max_core_max, "
+                " mem_used_avg, mem_used_max, psi_cpu_max, psi_mem_max, "
+                " psi_io_max, swap_out_sum) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    bucket,
+                    _avg(cpu_vals),
+                    _max(cpu_vals),
+                    _p95(cpu_vals),
+                    _max(_non_null(rows, "cpu_max_core")),
+                    int(mem_avg) if mem_avg is not None else None,
+                    _max(mem_vals),
+                    _max(_non_null(rows, "psi_cpu_some10")),
+                    _max(_non_null(rows, "psi_mem_some10")),
+                    _max(_non_null(rows, "psi_io_some10")),
+                    sum(swap_out) if swap_out else None,
+                ),
+            )
 
         # --- proc_pid_rollup_1m (SQL aggregation) ---
         # proc_samples is the dominant volume (processes × ticks); aggregate it
         # in SQLite (AVG/MAX) rather than pulling every row into Python.  No
         # percentile column here, so a single INSERT…SELECT…GROUP BY suffices.
-        # AVG/MAX return NULL for an all-NULL group, matching the previous
-        # Python ``_avg([]) -> None`` / ``max(...) if vals else None`` semantics.
         self.conn.execute(
             "INSERT OR REPLACE INTO proc_pid_rollup_1m "
             "(ts_min, proc_id, pid, cpu_avg, cpu_max, rss_avg, rss_max, "
@@ -961,8 +956,7 @@ class Storage:
         )
 
         # --- cg_rollup_1m (SQL aggregation) ---
-        # COALESCE(SUM(...), 0) reproduces the previous Python ``sum(empty) == 0``
-        # for the delta columns, while mem AVG/MAX stay NULL on an all-NULL group.
+        # An all-NULL group sums its deltas to 0, while mem AVG/MAX stay NULL.
         self.conn.execute(
             "INSERT OR REPLACE INTO cg_rollup_1m "
             "(ts_min, cg_id, cpu_usec_sum, mem_avg, mem_max, "
