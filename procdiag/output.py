@@ -37,9 +37,9 @@ def atomic_output(
     write cannot be replaced without cutting those links, so it is opened as is.
     """
     target = Path(path)
-    if target.exists() and (
-        not target.is_file()
-        or target.is_symlink()
+    if os.path.lexists(target) and (
+        os.path.islink(target)
+        or not os.path.isfile(target)
         or target.stat().st_nlink > 1
         or not os.access(target.parent, os.W_OK | os.X_OK)
     ):
