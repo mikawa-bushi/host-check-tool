@@ -16,14 +16,12 @@ from __future__ import annotations
 # -- eager rule registration -------------------------------------------------
 # Import order does not matter (rules are independent).
 from . import (  # noqa: F401  (imported for @register side-effects)
-    cpu,  # CPU-PERIODIC-01, CPU-SINGLECORE-01, CPU-SATURATION-01
-    crash,  # OOM-KILL-01, UNCLEAN-SHUTDOWN-01, SERVICE-RESTART-01, KERNEL-ERROR-01
-    # DISK-FULL-01, IO-BOTTLENECK-01, DISK-GROWTH-01, DISK-JOURNAL-01,
-    # DISK-INODE-01, FS-READONLY-01
+    cpu,
+    crash,
     io_disk,
-    leak,  # FD-LEAK-01, THREAD-LEAK-01, ZOMBIE-01
-    memory,  # MEM-LEAK-01, MEM-PRESSURE-01, SWAP-THRASH-01
-    thermal,  # THERMAL-01
+    leak,
+    memory,
+    thermal,
 )
 
 # -- public re-exports -------------------------------------------------------

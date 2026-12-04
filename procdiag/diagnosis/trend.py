@@ -622,9 +622,7 @@ def find_sustained_episodes(
     or an unsaturated bucket ends the current run.  A run qualifies as an
     episode only when it spans at least *min_consecutive* buckets.
 
-    Returns ``(start_ts, end_ts)`` for each qualifying episode.  Called through
-    :func:`.episodes.sustained_minutes` by CPU-SINGLECORE-01, CPU-SATURATION-01
-    and IO-BOTTLENECK-01, so the run detection lives in one place.
+    Returns ``(start_ts, end_ts)`` for each qualifying episode.
     """
     ordered = sorted(samples, key=lambda s: s[0])
     saturated = [i for i, (_, _, is_saturated) in enumerate(ordered) if is_saturated]

@@ -1,33 +1,5 @@
 """I/O and disk diagnostic rules.
 
-Currently implements:
-
-- **DISK-FULL-01**: Report a partition that is full for non-root processes
-  (WARNING from 90% used, CRITICAL from 95%), or predict when it will be by
-  fitting a linear trend to ``disk_samples`` (WARNING when fewer than 30 days
-  remain; CRITICAL when fewer than 7 days remain).
-- **IO-BOTTLENECK-01**: Detect sustained I/O pressure from ``psi_io_some10``
-  sustained above threshold for 15 minutes or more.  Ranks the processes that
-  did the most I/O while it lasted from ``proc_samples``; falls back to
-  ``cg_samples`` when per-process I/O counters are all NULL (non-root);
-  silences when no fallback data exists.
-- **DISK-GROWTH-01**: Detect rapid directory growth from ``dir_samples`` whose
-  daily increment between complete scans exceeds a configurable threshold.
-  When the directory
-  resides on the same mount-point as a DISK-FULL-01 finding the engine will
-  fold this finding into that parent.
-- **DISK-JOURNAL-01**: Detect an oversized systemd journal directory by
-  comparing the latest ``dir_samples`` size for paths under ``/var/log/journal``
-  to ``config.rules.journal_size_warn_gb``.  Not evaluated when no such path
-  was measured (watching ``/var/log`` alone does not measure the journal).
-- **DISK-INODE-01**: Report a filesystem whose inodes are running out
-  (WARNING from 90% used, CRITICAL from 95%), or predict when they will from
-  the trend of ``inodes_used``, like DISK-FULL-01 does for bytes.
-  Filesystems without a fixed inode table (btrfs) are skipped.
-- **FS-READONLY-01**: Detect a filesystem that switched from read-write to
-  read-only while recording (CRITICAL), or a root filesystem that is
-  read-only for the whole window (WARNING).
-
 Design doc reference: §6.2 DISK-FULL-01 / DISK-GROWTH-01 / DISK-JOURNAL-01 /
 IO-BOTTLENECK-01.
 """
