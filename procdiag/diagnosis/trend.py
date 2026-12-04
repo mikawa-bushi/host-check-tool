@@ -18,7 +18,16 @@ from collections import Counter, deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from itertools import accumulate
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    TypeVar,
+)
 
 from ..core import Confidence, Finding, Measurement, Observation, Window, covers
 from ..core.util import CMDLINE_SAMPLE_CHARS
@@ -579,8 +588,24 @@ def confidence_from_fit(
 
 
 # ---------------------------------------------------------------------------
-# find_sustained_episodes
+# split_runs / find_sustained_episodes
 # ---------------------------------------------------------------------------
+
+_T = TypeVar("_T")
+
+
+def split_runs(items: Iterable[_T], joined: Callable[[_T, _T], bool]) -> list[list[_T]]:
+    """*items* in order, cut into runs.
+
+    An item stays in the run of the item before it when ``joined(before, item)``.
+    """
+    runs: list[list[_T]] = []
+    for item in items:
+        if runs and joined(runs[-1][-1], item):
+            runs[-1].append(item)
+        else:
+            runs.append([item])
+    return runs
 
 
 def find_sustained_episodes(
@@ -601,41 +626,17 @@ def find_sustained_episodes(
     :func:`.episodes.sustained_minutes` by CPU-SINGLECORE-01, CPU-SATURATION-01
     and IO-BOTTLENECK-01, so the run detection lives in one place.
     """
-    episodes: list[tuple[float, float]] = []
-    run_start: float | None = None
-    run_end: float | None = None
-    run_len = 0
-    prev_bucket: int | None = None
-
-    for bucket, ts, is_saturated in sorted(samples, key=lambda s: s[0]):
-        is_consecutive = (
-            prev_bucket is None or (bucket - prev_bucket) <= max_gap_seconds
-        )
-
-        if is_saturated and is_consecutive:
-            if run_start is None:
-                run_start = ts
-            run_end = ts
-            run_len += 1
-        elif is_saturated and not is_consecutive:
-            if run_start is not None and run_len >= min_consecutive:
-                episodes.append((run_start, run_end))  # type: ignore[arg-type]
-            run_start = ts
-            run_end = ts
-            run_len = 1
-        else:
-            if run_start is not None and run_len >= min_consecutive:
-                episodes.append((run_start, run_end))  # type: ignore[arg-type]
-            run_start = None
-            run_end = None
-            run_len = 0
-
-        prev_bucket = bucket
-
-    if run_start is not None and run_len >= min_consecutive:
-        episodes.append((run_start, run_end))  # type: ignore[arg-type]
-
-    return episodes
+    ordered = sorted(samples, key=lambda s: s[0])
+    saturated = [i for i, (_, _, is_saturated) in enumerate(ordered) if is_saturated]
+    runs = split_runs(
+        saturated,
+        lambda a, b: b == a + 1 and ordered[b][0] - ordered[a][0] <= max_gap_seconds,
+    )
+    return [
+        (ordered[run[0]][1], ordered[run[-1]][1])
+        for run in runs
+        if len(run) >= min_consecutive
+    ]
 
 
 # ---------------------------------------------------------------------------

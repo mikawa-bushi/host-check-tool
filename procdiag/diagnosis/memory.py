@@ -57,6 +57,7 @@ from .trend import (
     proc_instances,
     proc_label,
     proc_trend_observations,
+    split_runs,
     worst_process_per_program,
 )
 
@@ -322,17 +323,6 @@ def _observed_minutes_by_day(
     return counts
 
 
-def _consecutive_runs(buckets: list[int]) -> list[list[int]]:
-    """Group sorted minute buckets into runs of consecutive minutes."""
-    runs: list[list[int]] = []
-    for bucket in buckets:
-        if runs and bucket == runs[-1][-1] + 1:
-            runs[-1].append(bucket)
-        else:
-            runs.append([bucket])
-    return runs
-
-
 def _minutes_by_day(buckets: Iterable[int]) -> dict[str, int]:
     """Minute buckets per local calendar day, in time order."""
     counts: dict[str, int] = {}
@@ -370,13 +360,10 @@ def _occurrences(runs: Iterable[range]) -> list[_Occurrence]:
     previous one ends joins the previous one's occurrence.
     """
     gap = _MEM_PRESSURE_OCCURRENCE_GAP_HOURS * 60
-    groups: list[list[range]] = []
-    for run in runs:
-        if groups and run.start - groups[-1][-1].stop < gap:
-            groups[-1].append(run)
-        else:
-            groups.append([run])
-    return [_Occurrence(tuple(group)) for group in groups]
+    return [
+        _Occurrence(tuple(group))
+        for group in split_runs(runs, lambda a, b: b.start - a.stop < gap)
+    ]
 
 
 @dataclass(frozen=True)
@@ -487,7 +474,7 @@ class MemPressureRule(Rule):
                 pressure_buckets.add(bucket)
         runs = [
             range(run[0], run[-1] + 1)
-            for run in _consecutive_runs(sorted(pressure_buckets))
+            for run in split_runs(sorted(pressure_buckets), lambda a, b: b == a + 1)
             if len(run) >= self.min_pressure_minutes
         ]
 
@@ -758,14 +745,13 @@ class SwapThrashRule(Rule):
         thrash_start = min(r["ts"] for r in thrash_rows)
         thrash_end = max(r["ts"] for r in thrash_rows)
 
-        episode_minutes: list[int] = []
-        first = prev = thrash_rows[0]["ts"]
-        for row in thrash_rows[1:]:
-            if row["ts"] - prev > _SWAP_THRASH_EPISODE_GAP_SECONDS:
-                episode_minutes.append(round((prev - first) / 60.0) + 1)
-                first = row["ts"]
-            prev = row["ts"]
-        episode_minutes.append(round((prev - first) / 60.0) + 1)
+        episode_minutes = [
+            round((run[-1]["ts"] - run[0]["ts"]) / 60.0) + 1
+            for run in split_runs(
+                thrash_rows,
+                lambda a, b: b["ts"] - a["ts"] <= _SWAP_THRASH_EPISODE_GAP_SECONDS,
+            )
+        ]
         duration_minutes = sum(episode_minutes)
         episode_count = len(episode_minutes)
 

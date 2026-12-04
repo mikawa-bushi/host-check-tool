@@ -26,6 +26,7 @@ from ..core import (
     register,
 )
 from ..core.util import humanize_duration
+from .trend import split_runs
 
 if TYPE_CHECKING:
     from ..storage import Storage
@@ -84,17 +85,8 @@ class ThermalThrottleRule(Rule):
 
     def _runs(self, rows, joined: list[bool]) -> list[list[int]]:
         """Indexes of each stretch of hot and slow *rows* that follow one another."""
-        runs: list[list[int]] = []
-        run: list[int] = []
-        for i, row in enumerate(rows):
-            if not self._hot_and_slow(row):
-                run = []
-            elif run and joined[i - 1]:
-                run.append(i)
-            else:
-                run = [i]
-                runs.append(run)
-        return runs
+        hot = [i for i, row in enumerate(rows) if self._hot_and_slow(row)]
+        return split_runs(hot, lambda a, b: b == a + 1 and joined[a])
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         rows = store.rows("thermal_samples", since=window.start_ts, until=window.end_ts)
