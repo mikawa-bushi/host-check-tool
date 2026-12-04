@@ -1,26 +1,5 @@
 """I/O and disk diagnostic rules.
 
-Currently implements:
-
-- **DISK-FULL-01**: Report a partition that is full for non-root processes
-  (WARNING from 90% used, CRITICAL from 95%), or predict when it will be by
-  fitting a linear trend to ``disk_samples`` (WARNING when fewer than 30 days
-  remain; CRITICAL when fewer than 7 days remain).
-- **IO-BOTTLENECK-01**: Detect sustained I/O pressure from ``psi_io_some10``
-  sustained above threshold for 15 minutes or more.  Ranks the processes that
-  did the most I/O while it lasted from ``proc_samples``; falls back to
-  ``cg_samples`` when per-process I/O counters are all NULL (non-root);
-  silences when no fallback data exists.
-- **DISK-GROWTH-01**: Detect rapid directory growth from ``dir_samples`` whose
-  daily increment between complete scans exceeds a configurable threshold.
-  When the directory
-  resides on the same mount-point as a DISK-FULL-01 finding the engine will
-  fold this finding into that parent.
-- **DISK-JOURNAL-01**: Detect an oversized systemd journal directory by
-  comparing the latest ``dir_samples`` size for paths under ``/var/log/journal``
-  to ``config.rules.journal_size_warn_gb``.  Not evaluated when no such path
-  was measured (watching ``/var/log`` alone does not measure the journal).
-
 Design doc reference: §6.2 DISK-FULL-01 / DISK-GROWTH-01 / DISK-JOURNAL-01 /
 IO-BOTTLENECK-01.
 """
@@ -62,12 +41,7 @@ _DISK_FULL_CRITICAL_DAYS: float = 7.0
 # recording, the 6 hours the other trend rules need by default.
 _MIN_TREND_HOURS: float = 6.0
 
-# IO-BOTTLENECK-01
-_IO_PSI_THRESHOLD: float = 30.0
-_IO_MIN_DURATION_MINUTES: float = 15.0
-
 # DISK-GROWTH-01
-_DISK_GROWTH_THRESHOLD_BYTES_PER_DAY: int = 100 * MiB  # 100 MB/day
 # A daily rate needs the complete scans of a directory to span this long.
 _DISK_GROWTH_MIN_SPAN_HOURS: float = 12.0
 
@@ -464,9 +438,8 @@ class IoBottleneckRule(Rule):
         "iotop -ao",
     ]
 
-    # Allow tests to override.
-    psi_threshold: float = _IO_PSI_THRESHOLD
-    min_duration_minutes: float = _IO_MIN_DURATION_MINUTES
+    psi_threshold: float = 30.0
+    min_duration_minutes: float = 15.0
     top_n: int = 5
     positive_tunables = ("top_n",)
 
@@ -651,8 +624,7 @@ class DiskGrowthRule(Rule):
         "du -sh /* | sort -rh | head -20",
     ]
 
-    # Allow tests to override.
-    threshold_bytes_per_day: int = _DISK_GROWTH_THRESHOLD_BYTES_PER_DAY
+    threshold_bytes_per_day: int = 100 * MiB  # 100 MB/day
     warn_multiplier: float = 2.0
 
     def missing_rows(self, store: "Storage", window: Window) -> tuple[str, ...]:
@@ -1013,12 +985,13 @@ class DiskInodeRule(Rule):
                 days_left is not None and days_left <= self.critical_days
             )
             bytes_pct = last["used"] / last["total"] * 100.0 if last["total"] else None
+            shown_pct = _shown_pct(used_pct, self.warning_pct, self.critical_pct)
             evidence = {
                 "mountpoint": mountpoint,
                 "also_mounted_at": also_at,
                 "inodes_used": used,
                 "inodes_total": total,
-                "used_pct": _shown_pct(used_pct, self.warning_pct, self.critical_pct),
+                "used_pct": shown_pct,
                 "bytes_used_pct": (
                     _shown_pct(bytes_pct, *self._bytes_levels)
                     if bytes_pct is not None
@@ -1027,7 +1000,6 @@ class DiskInodeRule(Rule):
                 "days_left": days_left,
                 "warning_pct": self.warning_pct,
             }
-            shown_pct = _shown_pct(used_pct, self.warning_pct, self.critical_pct)
             summary = (
                 f"{mountpoint}: inode 使用率 {shown_pct:.1f}%"
                 + (f" (約 {days_left:.1f}日で枯渇)" if days_left is not None else "")
