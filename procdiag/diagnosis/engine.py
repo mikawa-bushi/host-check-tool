@@ -337,7 +337,6 @@ class Engine:
         errored: list[str] = []
         uncovered: list[UncoveredRule] = []
         measurements: dict[str, list[Measurement]] = {}
-        unjudged: list[str] = []
         config_notes: list[str] = []
         unjudged_parts: dict[str, tuple[str, ...]] = {}
         coverage_cache: dict[tuple[str, str], bool] = {}
@@ -353,27 +352,34 @@ class Engine:
             )
             uncovered.append(gap)
 
+        def too_short(rule: Rule, why: str, required: float, remaining: float) -> None:
+            reasoning.append(f"{rule.rule_id}: {why}")
+            skipped.append(
+                SkippedRule(
+                    rule_id=rule.rule_id,
+                    title=rule.title,
+                    required_hours=required,
+                    remaining_hours=remaining,
+                )
+            )
+
         for rule_cls in rule_classes:
             rule, config_error = configure_rule(rule_cls, self.config)
             eff_min = rule.min_observation_hours
             if not covers(observed_hours, eff_min):
-                reasoning.append(
-                    f"{rule.rule_id}: 観測時間不足のためスキップ "
-                    f"({observed_hours:.1f}h < {eff_min:.1f}h)"
-                )
-                skipped.append(
-                    SkippedRule(
-                        rule_id=rule.rule_id,
-                        title=rule.title,
-                        required_hours=eff_min,
-                        remaining_hours=max(eff_min - observed_hours, 0.1),
-                    )
+                too_short(
+                    rule,
+                    "観測時間不足のためスキップ "
+                    f"({observed_hours:.1f}h < {eff_min:.1f}h)",
+                    eff_min,
+                    max(eff_min - observed_hours, 0.1),
                 )
                 continue
             gap = self._coverage_gap(store, rule, window, coverage_cache, unobserved)
             if gap is not None:
                 not_recorded(gap)
                 continue
+            measured: Optional[list[Measurement]] = None
             try:
                 missing = rule.missing_rows(store, window)
                 if missing:
@@ -389,17 +395,12 @@ class Engine:
                 shortfall = rule.recording_shortfall_hours(store, window)
                 if shortfall > 0:
                     shortfall = max(shortfall, 0.1)
-                    reasoning.append(
-                        f"{rule.rule_id}: 判定に必要な観測が足りないためスキップ "
-                        f"(あと {shortfall:.1f}h)"
-                    )
-                    skipped.append(
-                        SkippedRule(
-                            rule_id=rule.rule_id,
-                            title=rule.title,
-                            required_hours=observed_hours + shortfall,
-                            remaining_hours=shortfall,
-                        )
+                    too_short(
+                        rule,
+                        "判定に必要な観測が足りないためスキップ "
+                        f"(あと {shortfall:.1f}h)",
+                        observed_hours + shortfall,
+                        shortfall,
                     )
                     continue
                 if isinstance(rule, MeasuredRule):
@@ -410,7 +411,6 @@ class Engine:
                 notes = rule.coverage_notes(store, window)
                 if notes:
                     unjudged_parts[rule.rule_id] = notes
-                unjudged.extend(notes)
                 pending = rule.pending_parts(store, window)
                 if pending:
                     waits = "、".join(
@@ -438,7 +438,7 @@ class Engine:
                     f"{rule.rule_id}: 設定の適用に失敗 — 既定値で評価: {config_error}"
                 )
                 config_notes.append(config_error)
-            if isinstance(rule, MeasuredRule):
+            if measured is not None:
                 measurements[rule.rule_id] = measured
 
             if self.verbose:
@@ -472,7 +472,7 @@ class Engine:
             window,
             events_in_window=has_data,
             unobserved=unobserved,
-            unjudged=unjudged,
+            unjudged=[note for notes in unjudged_parts.values() for note in notes],
         )
         quality.notes[:0] = load_problems
         quality.notes.extend(config_notes)
@@ -651,12 +651,15 @@ class Engine:
         )
         logged_until = None if until is None else store.events_end(until)
 
+        def events(kind: str, until: Optional[float] = until) -> list:
+            return store.rows(
+                "ops_events", since=since, until=until, where=f"kind = '{kind}'"
+            )
+
         # Gap total: the holes, plus the delay seconds of each gap event
         # ("<delay>s ジョブ<name>") that is not one of them.  A job late after
         # a suspend reports the hole it ends, which is counted already.
-        gap_rows = store.rows(
-            "ops_events", since=since, until=until, where="kind = 'gap'"
-        )
+        gap_rows = events("gap")
         gap_seconds = sum(end - start for start, end in window.holes) + sum(
             _parse_gap_delay_seconds(r["detail"])
             for r in gap_rows
@@ -669,11 +672,7 @@ class Engine:
             window.start_ts, window.end_ts
         )
 
-        throttle_events = len(
-            store.rows(
-                "ops_events", since=since, until=until, where="kind = 'throttle_down'"
-            )
-        )
+        throttle_events = len(events("throttle_down"))
         missing_io_pct = store.missing_io_ratio(window.start_ts, window.end_ts)
 
         notes: list[str] = list(unjudged)
@@ -682,15 +681,7 @@ class Engine:
                 f"io_counters 欠損率 {missing_io_pct:.0%} — "
                 "非 root 実行のため他ユーザープロセスの I/O が読めません"
             )
-        notes.extend(
-            r["detail"]
-            for r in store.rows(
-                "ops_events",
-                since=since,
-                until=logged_until,
-                where="kind = 'data_lost'",
-            )
-        )
+        notes.extend(r["detail"] for r in events("data_lost", until=logged_until))
         if window.holes:
             notes.append(holes_note(window.holes))
         future = store.future_bounds()
@@ -703,17 +694,17 @@ class Engine:
         notes.extend(
             f"{_local_minute(r['ts'])} に時計の巻き戻しを検出しました。"
             "それより前の記録の時刻は、実際より進んでいた可能性があります"
-            for r in store.rows(
-                "ops_events", since=since, until=until, where="kind = 'clock_skew'"
-            )
+            for r in events("clock_skew")
         )
         notes.extend(_unobserved_notes(unobserved, window))
         if events_in_window:
             notes.extend(
                 dict.fromkeys(
                     f"記録中に失敗した処理があります ({_local_minute(ts)} 以降): {detail}"
-                    for ts, _, until, detail in store.session_events("sampler_failed")
-                    if ts <= logged_until and until > window.start_ts
+                    for ts, _, session_end, detail in store.session_events(
+                        "sampler_failed"
+                    )
+                    if ts <= logged_until and session_end > window.start_ts
                 )
             )
 
@@ -814,30 +805,16 @@ def fold(findings: list[Finding]) -> list[Finding]:
     The fold table ``_FOLD_INTO`` is a plain dict and can be extended for
     future rule relationships without changing this function.
     """
-    # Build an index of parent findings by (rule_id, subject).
-    parent_index: dict[tuple[str, str], Finding] = {}
-    for f in findings:
-        parent_id = _FOLD_INTO.get(f.rule_id)
-        if parent_id is None:
-            # This finding can be a parent — index it.
-            parent_index[(f.rule_id, f.subject)] = f
-
+    parents = {
+        (f.rule_id, f.subject): f for f in findings if f.rule_id not in _FOLD_INTO
+    }
     kept: list[Finding] = []
     for f in findings:
-        parent_rule_id = _FOLD_INTO.get(f.rule_id)
-        if parent_rule_id is None:
+        parent_id = _FOLD_INTO.get(f.rule_id)
+        parent = None if parent_id is None else parents.get((parent_id, f.subject))
+        if parent is None:
             kept.append(f)
-            continue
-
-        # This finding should be absorbed by the parent if a matching parent
-        # exists with the same subject.
-        parent = parent_index.get((parent_rule_id, f.subject))
-        if parent is not None:
+        else:
             parent.related.append(f.rule_id)
             parent.folded.append(f)
-            # Do not add this finding to the kept list.
-        else:
-            # No parent to fold into — keep as-is.
-            kept.append(f)
-
     return kept
