@@ -941,6 +941,7 @@ class Storage:
         # proc_samples is the dominant volume (processes × ticks); aggregate it
         # in SQLite (AVG/MAX) rather than pulling every row into Python.  No
         # percentile column here, so a single INSERT…SELECT…GROUP BY suffices.
+        # AVG/MAX give NULL for a group whose values are all NULL.
         self.conn.execute(
             "INSERT OR REPLACE INTO proc_pid_rollup_1m "
             "(ts_min, proc_id, pid, cpu_avg, cpu_max, rss_avg, rss_max, "
