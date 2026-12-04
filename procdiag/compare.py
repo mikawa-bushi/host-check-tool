@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 COMPARE_FORMAT = "procdiag-compare/1"
 MATERIAL_CHANGE = 0.2
+_MINUTE_IN_HOURS = 1 / 60
 
 _SEVERITY_RANK = {Severity.INFO: 0, Severity.WARNING: 1, Severity.CRITICAL: 2}
 
@@ -360,6 +361,22 @@ class Evaluated:
     window: Window
     raw_hours: float
     diagnosis: Diagnosis
+
+
+def raw_hours_in(store: Storage, window: Window) -> float:
+    raw = store.time_bounds("sys_samples", window.start_ts, window.end_ts)
+    return window.observed_hours_between(*raw) if raw else 0.0
+
+
+def partial_raw_rules(diag: Diagnosis, window: Window, raw_hours: float) -> list[str]:
+    """Empty unless the raw rows cover part, not all, of *window*."""
+    if not 0 < raw_hours < window.observed_hours - _MINUTE_IN_HOURS:
+        return []
+    return [
+        rid
+        for rid in diag.evaluated_rules
+        if (cls := get_rule(rid)) and set(cls.requires_rows) & set(RAW_TABLES)
+    ]
 
 
 @dataclass(frozen=True)
@@ -720,13 +737,9 @@ def _note_list(before: Side, after: Side, *, has_rows: bool) -> list[Note]:
     )
     for side in (before, after):
         res = side.result
-        if res is None or not 0 < res.raw_hours < res.window.observed_hours - 1 / 60:
+        if res is None:
             continue
-        raw_rules = [
-            rid
-            for rid in res.diagnosis.evaluated_rules
-            if (cls := get_rule(rid)) and set(cls.requires_rows) & set(RAW_TABLES)
-        ]
+        raw_rules = partial_raw_rules(res.diagnosis, res.window, res.raw_hours)
         if raw_rules:
             notes.append(
                 Note(
@@ -822,9 +835,7 @@ def _evaluate_side(
         if bounds is not None:
             diag = engine.run(store, only=only, skip=skip, window=Window(*bounds))
             window = diag.window or Window(*bounds)
-            raw = store.time_bounds("sys_samples", window.start_ts, window.end_ts)
-            raw_hours = window.observed_hours_between(*raw) if raw else 0.0
-            result = Evaluated(window, raw_hours, diag)
+            result = Evaluated(window, raw_hours_in(store, window), diag)
     return Side(
         name=name,
         db=store.path,

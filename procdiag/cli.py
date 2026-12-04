@@ -59,16 +59,17 @@ _EXIT_INTERRUPTED = 130
 
 _READ_ONLY_MOUNT = "読み取り専用のファイルシステムにあります"
 
-_DB_MISSING_MSG = (
-    "エラー: DB ファイルが見つかりません: {db}\n"
-    "先に procdiag record を実行してください。"
-)
-
 
 def _fail(message: str) -> NoReturn:
     """Print ``エラー: <message>`` and exit with the precondition-error code."""
     click.echo(f"エラー: {message}", err=True)
     sys.exit(_EXIT_USAGE)
+
+
+def _db_missing(path: object) -> NoReturn:
+    _fail(
+        f"DB ファイルが見つかりません: {path}\n先に procdiag record を実行してください。"
+    )
 
 
 def _reason(exc: OSError) -> str:
@@ -153,9 +154,9 @@ def _output_failed(path: object, reason: str) -> NoReturn:
     _fail(f"出力先を使えません: {path} ({reason})")
 
 
-def _require_output(path: str) -> None:
+def _require_output(path: object, *, make_parents: bool = False) -> None:
     """Exit (code 4) before the work starts when *path* cannot be written."""
-    problem = _output_problem(Path(path))
+    problem = _output_problem(Path(path), make_parents=make_parents)
     if problem:
         _output_failed(path, problem)
 
@@ -238,8 +239,7 @@ def _load_config(
     try:
         cfg = load_config(Path(config_path) if config_path is not None else None)
     except ValueError as exc:
-        click.echo(f"エラー: {exc}", err=True)
-        sys.exit(_EXIT_USAGE)
+        _fail(str(exc))
     if db_path is not None:
         cfg = cfg.with_db_path(db_path)
     notice = cfg.db_path_notice() if uses_db else None
@@ -292,8 +292,7 @@ def _ensure_db_and_config(
     """
     cfg = _load_config(config_path, db_path)
     if not os.path.exists(cfg.db_path):
-        click.echo(_DB_MISSING_MSG.format(db=cfg.db_path), err=True)
-        sys.exit(_EXIT_USAGE)
+        _db_missing(cfg.db_path)
     return cfg, cfg.db_path
 
 
@@ -334,11 +333,6 @@ def _split_ids(value: Optional[str]) -> Optional[list[str]]:
     return [s.strip() for s in value.split(",") if s.strip()] if value else None
 
 
-def _load_registries() -> None:
-    """Import the built-in rule and sampler modules to fill both registries."""
-    from . import diagnosis, samplers  # noqa: F401  (imported for registration)
-
-
 def _parse_period(
     since: Optional[str], until: Optional[str]
 ) -> tuple[Optional[float], Optional[float]]:
@@ -349,11 +343,9 @@ def _parse_period(
         start = parse_instant(since) if since is not None else None
         end = parse_instant(until) if until is not None else None
     except CompareError as exc:
-        click.echo(f"エラー: {exc}", err=True)
-        sys.exit(_EXIT_USAGE)
+        _fail(str(exc))
     if start is not None and end is not None and start >= end:
-        click.echo("エラー: --since は --until より前の時刻にしてください", err=True)
-        sys.exit(_EXIT_USAGE)
+        _fail("--since は --until より前の時刻にしてください")
     return start, end
 
 
@@ -365,8 +357,7 @@ def _local_minute(ts: float) -> str:
 
 def _period_notes(store: "Storage", diag: Diagnosis, *, chosen: bool) -> list[str]:
     """Say what the diagnosed period leaves out, for the quality notes."""
-    from .core.rule import get_rule
-    from .storage import RAW_TABLES
+    from .compare import partial_raw_rules, raw_hours_in
 
     window = diag.window
     if window is None:
@@ -381,14 +372,9 @@ def _period_notes(store: "Storage", diag: Diagnosis, *, chosen: bool) -> list[st
             f" {hours:.1f} 時間です。それより前も診断するには --since を"
             "指定してください (期間が長いほど時間とメモリを使います)。"
         )
-    raw = store.time_bounds("sys_samples", window.start_ts, window.end_ts)
-    raw_hours = window.observed_hours_between(*raw) if raw else 0.0
-    raw_rules = [
-        rid
-        for rid in diag.evaluated_rules
-        if (cls := get_rule(rid)) and set(cls.requires_rows) & set(RAW_TABLES)
-    ]
-    if raw_rules and 0 < raw_hours < hours - 1 / 60:
+    raw_hours = raw_hours_in(store, window)
+    raw_rules = partial_raw_rules(diag, window, raw_hours)
+    if raw_rules:
         notes.append(
             f"期間 {hours:.1f} 時間のうち生データがあるのは"
             f" {raw_hours:.1f} 時間です。{', '.join(raw_rules)} は"
@@ -493,20 +479,17 @@ def _host_label(cfg: ProcdiagConfig) -> str:
 
 
 def _exit_code(diag: Diagnosis, *, exit_zero_on_info: bool = False) -> int:
-    """Map a diagnosis to the documented ``check`` exit code.
+    """Nothing recorded exits 3, not 0, so that CI can tell it from "all clear"."""
+    from .report import Outcome, outcome_of
 
-    0=healthy / 1=critical or warning / 2=info-only findings (0 with
-    ``exit_zero_on_info``, for CI) / 3=no observation data at all.
-    """
-    if any(f.severity.value in ("warning", "critical") for f in diag.findings):
-        return 1
-    if diag.findings and not exit_zero_on_info:
-        return 2
-    if diag.no_data and not diag.findings:
-        # Empty DB / no observation at all — distinct from a healthy host so
-        # callers (CI, wrappers) can tell "nothing recorded" from "all clear".
-        return _EXIT_NO_DATA
-    return 0
+    return {
+        Outcome.PROBLEMS: 1,
+        Outcome.INFO_ONLY: 0 if exit_zero_on_info else 2,
+        Outcome.NO_DATA: _EXIT_NO_DATA,
+        Outcome.NOT_EVALUATED: 0,
+        Outcome.PARTIAL: 0,
+        Outcome.CLEAR: 0,
+    }[outcome_of(diag)]
 
 
 # ---------------------------------------------------------------------------
@@ -904,14 +887,9 @@ def quick(
     try:
         seconds = parse_duration(duration)
     except ValueError as exc:
-        click.echo(f"エラー: {exc}", err=True)
-        sys.exit(_EXIT_USAGE)
+        _fail(str(exc))
     if seconds <= 0:
-        click.echo(
-            f"エラー: --duration には 0 より長い時間を指定してください: {duration}",
-            err=True,
-        )
-        sys.exit(_EXIT_USAGE)
+        _fail(f"--duration には 0 より長い時間を指定してください: {duration}")
     cfg = _load_config(config_path, uses_db=False, records=True)
     out = Path(out_dir or time.strftime("procdiag-quick-%Y%m%d-%H%M%S"))
     try:
@@ -923,19 +901,15 @@ def quick(
                     raise OSError(errno.EROFS, _READ_ONLY_MOUNT)
                 raise PermissionError(errno.EACCES, "書き込めません")
     except OSError as exc:
-        click.echo(
-            f"エラー: 出力先を使えません: {out} ({exc.strerror})\n"
-            "書き込めるディレクトリで実行するか、--out で書き込める場所を指定してください。",
-            err=True,
+        _fail(
+            f"出力先を使えません: {out} ({exc.strerror})\n"
+            "書き込めるディレクトリで実行するか、--out で書き込める場所を指定してください。"
         )
-        sys.exit(_EXIT_USAGE)
     if occupied:
-        click.echo(
-            f"エラー: 出力先が空のディレクトリではありません: {out}\n"
-            "まだ無いパスか、空のディレクトリを --out に指定してください。",
-            err=True,
+        _fail(
+            f"出力先が空のディレクトリではありません: {out}\n"
+            "まだ無いパスか、空のディレクトリを --out に指定してください。"
         )
-        sys.exit(_EXIT_USAGE)
     db = out / "procdiag.db"
     color = should_use_color(no_color)
 
@@ -1083,8 +1057,7 @@ def compare(
     from .core.util import should_use_color
 
     if dbs and db_path:
-        click.echo("エラー: --db と DB の位置引数は同時に指定できません", err=True)
-        sys.exit(_EXIT_USAGE)
+        _fail("--db と DB の位置引数は同時に指定できません")
     suffix = Path(output or "").suffix.lower()
     fmt = fmt or ("json" if _FORMAT_BY_SUFFIX.get(suffix) == "json" else "text")
     cfg = _load_config(config_path, db_path, uses_db=not dbs)
@@ -1103,15 +1076,13 @@ def compare(
         )
         for path in paths:
             if not path.exists():
-                click.echo(_DB_MISSING_MSG.format(db=path), err=True)
-                sys.exit(_EXIT_USAGE)
+                _db_missing(path)
         with _db_guard(*paths):
             result = run_compare(
                 cfg, request, only=only_ids, skip=skip_ids, verbose=verbose
             )
     except CompareError as exc:
-        click.echo(f"エラー: {exc}", err=True)
-        sys.exit(_EXIT_USAGE)
+        _fail(str(exc))
 
     if fmt == "json":
         text = report_mod.render_comparison_json(result)
@@ -1230,9 +1201,7 @@ def bundle(
 
     cfg = _load_config(config_path, db_path)
     out = Path(out_path or default_bundle_name(socket.gethostname()))
-    problem = _output_problem(out, make_parents=True)
-    if problem:
-        _output_failed(out, problem)
+    _require_output(out, make_parents=True)
     with _db_guard(cfg.db_path):
         try:
             result = create_bundle(
@@ -1267,11 +1236,10 @@ def explain(name: Optional[str]) -> None:
     引数なし: 登録済みのルールとサンプラーを一覧表示します。
     引数あり: ルール ID (大文字) またはサンプラー名 (小文字) の詳細を表示します。
     """
+    from . import diagnosis, samplers  # noqa: F401  (imported for registration)
     from .core.rule import all_rules, get_rule
     from .core.sampler import all_samplers, get_sampler
     from .core.util import neutralize
-
-    _load_registries()
 
     if name is None:
         rules = all_rules()

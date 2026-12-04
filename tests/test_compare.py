@@ -378,6 +378,22 @@ class TestNotesAndExitCodes:
         assert note.detail["rules"] == ["CPU-SATURATION-01", "OOM-KILL-01"]
         assert "48.0 / 168.0 時間" in note.message
 
+    @pytest.mark.parametrize(
+        "raw_hours, noted",
+        [
+            pytest.param(0.0, False, id="no-raw-rows"),
+            pytest.param(168.0, False, id="raw-rows-throughout"),
+            pytest.param(168.0 - 0.5 / 60, False, id="half-a-minute-short"),
+            pytest.param(168.0 - 1 / 60, False, id="one-minute-short"),
+            pytest.param(168.0 - 2 / 60, True, id="two-minutes-short"),
+        ],
+    )
+    def test_raw_coverage_is_noted_only_when_partial(self, raw_hours, noted):
+        before = _diag(evaluated=["MEM-LEAK-01", "CPU-SATURATION-01"])
+        cmp = _compare(before, _diag(), b={"raw_hours": raw_hours})
+        kinds = [n.kind for n in cmp.notes]
+        assert kinds == ([NoteKind.RAW_PARTIAL] if noted else [])
+
     def test_a_side_without_data_exits_3(self):
         cmp = _compare(_diag(), None)
         assert exit_code(cmp) == 3
