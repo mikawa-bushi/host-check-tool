@@ -362,6 +362,26 @@ class Evaluated:
     diagnosis: Diagnosis
 
 
+def raw_hours_in(store: Storage, window: Window) -> float:
+    """The hours of *window* that still have raw samples, not only rollups."""
+    raw = store.time_bounds("sys_samples", window.start_ts, window.end_ts)
+    return window.observed_hours_between(*raw) if raw else 0.0
+
+
+def raw_only_rules(diag: Diagnosis, window: Window, raw_hours: float) -> list[str]:
+    """The rules *diag* ran on raw rows when those cover only part of *window*.
+
+    Empty when the raw rows cover the whole window (to the minute) or none of it.
+    """
+    if not 0 < raw_hours < window.observed_hours - 1 / 60:
+        return []
+    return [
+        rid
+        for rid in diag.evaluated_rules
+        if (cls := get_rule(rid)) and set(cls.requires_rows) & set(RAW_TABLES)
+    ]
+
+
 @dataclass(frozen=True)
 class Side:
     name: SideName
@@ -720,13 +740,9 @@ def _note_list(before: Side, after: Side, *, has_rows: bool) -> list[Note]:
     )
     for side in (before, after):
         res = side.result
-        if res is None or not 0 < res.raw_hours < res.window.observed_hours - 1 / 60:
+        if res is None:
             continue
-        raw_rules = [
-            rid
-            for rid in res.diagnosis.evaluated_rules
-            if (cls := get_rule(rid)) and set(cls.requires_rows) & set(RAW_TABLES)
-        ]
+        raw_rules = raw_only_rules(res.diagnosis, res.window, res.raw_hours)
         if raw_rules:
             notes.append(
                 Note(
@@ -822,9 +838,7 @@ def _evaluate_side(
         if bounds is not None:
             diag = engine.run(store, only=only, skip=skip, window=Window(*bounds))
             window = diag.window or Window(*bounds)
-            raw = store.time_bounds("sys_samples", window.start_ts, window.end_ts)
-            raw_hours = window.observed_hours_between(*raw) if raw else 0.0
-            result = Evaluated(window, raw_hours, diag)
+            result = Evaluated(window, raw_hours_in(store, window), diag)
     return Side(
         name=name,
         db=store.path,

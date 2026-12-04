@@ -358,8 +358,7 @@ def _local_minute(ts: float) -> str:
 
 def _period_notes(store: "Storage", diag: Diagnosis, *, chosen: bool) -> list[str]:
     """Say what the diagnosed period leaves out, for the quality notes."""
-    from .core.rule import get_rule
-    from .storage import RAW_TABLES
+    from .compare import raw_hours_in, raw_only_rules
 
     window = diag.window
     if window is None:
@@ -374,14 +373,9 @@ def _period_notes(store: "Storage", diag: Diagnosis, *, chosen: bool) -> list[st
             f" {hours:.1f} 時間です。それより前も診断するには --since を"
             "指定してください (期間が長いほど時間とメモリを使います)。"
         )
-    raw = store.time_bounds("sys_samples", window.start_ts, window.end_ts)
-    raw_hours = window.observed_hours_between(*raw) if raw else 0.0
-    raw_rules = [
-        rid
-        for rid in diag.evaluated_rules
-        if (cls := get_rule(rid)) and set(cls.requires_rows) & set(RAW_TABLES)
-    ]
-    if raw_rules and 0 < raw_hours < hours - 1 / 60:
+    raw_hours = raw_hours_in(store, window)
+    raw_rules = raw_only_rules(diag, window, raw_hours)
+    if raw_rules:
         notes.append(
             f"期間 {hours:.1f} 時間のうち生データがあるのは"
             f" {raw_hours:.1f} 時間です。{', '.join(raw_rules)} は"
