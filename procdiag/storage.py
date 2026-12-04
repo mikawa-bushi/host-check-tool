@@ -1097,6 +1097,13 @@ class Storage:
         except sqlite3.Error as exc:
             logger.warning("DBサイズガード: イベント記録失敗 (%s): %s", kind, exc)
 
+    def _free_bytes(self) -> int:
+        """Free space on the DB's disk, 0 when it cannot be read."""
+        try:
+            return shutil.disk_usage(self.path.parent).free
+        except OSError:
+            return 0
+
     def _vacuum(self, result_size: int) -> bool:
         """VACUUM when the disk can hold its copy; True when it ran.
 
@@ -1108,10 +1115,7 @@ class Storage:
         hourly run tries again.
         """
         needed = 2 * result_size
-        try:
-            free = shutil.disk_usage(self.path.parent).free
-        except OSError:
-            free = 0
+        free = self._free_bytes()
         if free < needed:
             logger.warning(
                 "DBサイズガード: VACUUM を見送り (空き %d MB < 必要 %d MB)",
@@ -1185,19 +1189,13 @@ class Storage:
             (bool, False when the VACUUM was skipped or failed).
         """
 
-        def free_bytes() -> int:
-            try:
-                return shutil.disk_usage(self.path.parent).free
-            except OSError:
-                return 0
-
         def fits(size: int) -> bool:
             """Would the DB be *size* bytes and the limits still hold?"""
             if max_bytes is not None and size > max_bytes:
                 return False
             if min_free_bytes is not None:
                 returned = self._disk_bytes() - size
-                if free_bytes() + returned < min_free_bytes:
+                if self._free_bytes() + returned < min_free_bytes:
                     return False
             return True
 
@@ -1214,11 +1212,11 @@ class Storage:
         if fits(self._disk_bytes()):
             return {"triggered": False}
 
-        low_disk = min_free_bytes is not None and free_bytes() < min_free_bytes
+        low_disk = min_free_bytes is not None and self._free_bytes() < min_free_bytes
 
         def can_vacuum(size: int) -> bool:
             # The WAL the cuts grew is given back before the VACUUM runs.
-            return free_bytes() + self._wal_bytes() >= 2 * size
+            return self._free_bytes() + self._wal_bytes() >= 2 * size
 
         def goal(size: int) -> bool:
             return fits(size) and (can_vacuum(size) or not low_disk)
@@ -1230,7 +1228,7 @@ class Storage:
             if min_free_bytes is None:
                 return False
             least = self._vacuum_size_bounds()[0]
-            return free_bytes() + self._disk_bytes() - least < min_free_bytes
+            return self._free_bytes() + self._disk_bytes() - least < min_free_bytes
 
         file_bytes = self.path.stat().st_size
         unreachable = False
@@ -1249,9 +1247,8 @@ class Storage:
             keep = len(applied)
             if not goal(sizes[-1]):
                 if not can_vacuum(sizes[-1]):
-                    target = (1 - _GUARD_HOLD_SLACK) * file_bytes
-                    keep = next(
-                        (i for i, size in enumerate(sizes) if size <= target), keep
+                    keep = _fewest_rungs_within(
+                        sizes, (1 - _GUARD_HOLD_SLACK) * file_bytes
                     )
                 elif floor_out_of_reach():
                     # Not even the least a VACUUM can leave at the bottom rung
@@ -1261,14 +1258,7 @@ class Storage:
                     # error leaves room, every rung stays and the VACUUM that
                     # follows settles it.
                     unreachable = True
-                    keep = next(
-                        (
-                            i
-                            for i, size in enumerate(sizes)
-                            if max_bytes is None or size <= max_bytes
-                        ),
-                        keep,
-                    )
+                    keep = _fewest_rungs_within(sizes, max_bytes)
             if keep < len(applied):
                 self.conn.execute(f"ROLLBACK TO guard_{keep}")
             self.conn.commit()
@@ -1299,7 +1289,7 @@ class Storage:
         wal_failure = self._truncate_wal()
         size_after = self._disk_bytes()
         if vacuumed and not unreachable and min_free_bytes is not None:
-            free_after = free_bytes()
+            free_after = self._free_bytes()
             if free_after < min_free_bytes:
                 self._guard_event(
                     "db_guard_error",
@@ -2009,6 +1999,18 @@ class Storage:
 def _minute(ts: float) -> float:
     """Start of the minute *ts* falls in (the ``ts_min`` of its rollup row)."""
     return int(ts / 60) * 60.0
+
+
+def _fewest_rungs_within(sizes: List[int], limit: Optional[float]) -> int:
+    """How many rungs to keep so the estimate is at most *limit*.
+
+    ``sizes[i]`` is the estimate after *i* rungs; all of them are kept when
+    none is within *limit*, and none when there is no limit.
+    """
+    return next(
+        (i for i, size in enumerate(sizes) if limit is None or size <= limit),
+        len(sizes) - 1,
+    )
 
 
 def _storable_row(row: tuple) -> tuple:
