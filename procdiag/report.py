@@ -446,7 +446,7 @@ def _skipped_list(diag: Diagnosis) -> str:
 # ---------------------------------------------------------------------------
 
 
-class _Outcome(Enum):
+class Outcome(Enum):
     """What the report may say about the host, from the engine's own verdict."""
 
     PROBLEMS = "problems"  # a warning / critical finding
@@ -457,16 +457,17 @@ class _Outcome(Enum):
     CLEAR = "clear"  # no findings, every selected rule ran
 
 
-def _outcome(diag: Diagnosis) -> _Outcome:
+def outcome_of(diag: Diagnosis) -> Outcome:
+    """The verdict on *diag* that the report states and the exit code follows."""
     if any(f.severity in (Severity.WARNING, Severity.CRITICAL) for f in diag.findings):
-        return _Outcome.PROBLEMS
+        return Outcome.PROBLEMS
     if diag.findings:
-        return _Outcome.INFO_ONLY
+        return Outcome.INFO_ONLY
     if diag.no_data:
-        return _Outcome.NO_DATA
+        return Outcome.NO_DATA
     if not diag.healthy:
-        return _Outcome.NOT_EVALUATED
-    return _Outcome.CLEAR if diag.fully_evaluated else _Outcome.PARTIAL
+        return Outcome.NOT_EVALUATED
+    return Outcome.CLEAR if diag.fully_evaluated else Outcome.PARTIAL
 
 
 def _self_load_text(q: ObservationQuality) -> str:
@@ -515,28 +516,28 @@ def render_terminal(
 
     lines.append("")
 
-    outcome = _outcome(diag)
+    outcome = outcome_of(diag)
     warn = _c(_ANSI.get(Severity.WARNING, ""), color)
-    if outcome is _Outcome.NO_DATA:
+    if outcome is Outcome.NO_DATA:
         lines.append(
             f"{_c(_BOLD, color)}{warn}"
             f"⚠ 観測データがありません。procdiag record でデータを記録してから "
             f"再度 check してください。{_c(_RESET, color)}"
         )
-    elif outcome is _Outcome.NOT_EVALUATED:
+    elif outcome is Outcome.NOT_EVALUATED:
         lines.append(
             f"{_c(_BOLD, color)}{warn}"
             f"診断: 評価できたルールがありません。問題がないとはまだ言えません。"
             f"{_c(_RESET, color)}"
         )
-    elif outcome in (_Outcome.CLEAR, _Outcome.PARTIAL):
-        scope = "" if outcome is _Outcome.CLEAR else "評価できた範囲では"
+    elif outcome in (Outcome.CLEAR, Outcome.PARTIAL):
+        scope = "" if outcome is Outcome.CLEAR else "評価できた範囲では"
         lines.append(
             f"{_c(_BOLD, color)}{_c(_GREEN, color)}"
             f"診断: {scope}問題は見つかりませんでした。{_c(_RESET, color)}"
         )
     else:
-        if outcome is _Outcome.INFO_ONLY:
+        if outcome is Outcome.INFO_ONLY:
             info = _c(_ANSI[Severity.INFO], color)
             lines.append(
                 f"{_c(_BOLD, color)}{info}"
@@ -1009,20 +1010,20 @@ def render_html(
 
 def _summary_section(diag: Diagnosis) -> str:
     """① サマリ: health badge, verdict and the finding table."""
-    outcome = _outcome(diag)
-    if outcome is _Outcome.NO_DATA:
+    outcome = outcome_of(diag)
+    if outcome is Outcome.NO_DATA:
         badge = '<span class="badge-warn">観測データなし</span>'
         verdict = "観測データがありません。procdiag record でデータを記録してください"
-    elif outcome is _Outcome.NOT_EVALUATED:
+    elif outcome is Outcome.NOT_EVALUATED:
         badge = '<span class="badge-warn">未評価</span>'
         verdict = "評価できたルールがありません。問題がないとはまだ言えません"
-    elif outcome is _Outcome.CLEAR:
+    elif outcome is Outcome.CLEAR:
         badge = '<span class="badge-ok">正常</span>'
         verdict = "問題は見つかりませんでした"
-    elif outcome is _Outcome.PARTIAL:
+    elif outcome is Outcome.PARTIAL:
         badge = '<span class="badge-warn">問題なし (一部未評価)</span>'
         verdict = "評価できた範囲では問題は見つかりませんでした"
-    elif outcome is _Outcome.INFO_ONLY:
+    elif outcome is Outcome.INFO_ONLY:
         n_info = len(diag.findings)
         badge = f'<span class="badge-info">参考 — info {n_info}件</span>'
         verdict = f"critical / warning の問題はありませんが、info の検出が {n_info} 件あります"

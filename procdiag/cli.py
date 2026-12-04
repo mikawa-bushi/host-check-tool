@@ -486,20 +486,18 @@ def _host_label(cfg: ProcdiagConfig) -> str:
 
 
 def _exit_code(diag: Diagnosis, *, exit_zero_on_info: bool = False) -> int:
-    """Map a diagnosis to the documented ``check`` exit code.
+    """The documented ``check`` exit code for the verdict the report states.
 
-    0=healthy / 1=critical or warning / 2=info-only findings (0 with
-    ``exit_zero_on_info``, for CI) / 3=no observation data at all.
+    1=critical or warning / 2=info-only findings (0 with ``exit_zero_on_info``,
+    for CI) / 3=nothing recorded, so that CI can tell it from "all clear" / 0.
     """
-    if any(f.severity.value in ("warning", "critical") for f in diag.findings):
-        return 1
-    if diag.findings and not exit_zero_on_info:
-        return 2
-    if diag.no_data and not diag.findings:
-        # Empty DB / no observation at all — distinct from a healthy host so
-        # callers (CI, wrappers) can tell "nothing recorded" from "all clear".
-        return _EXIT_NO_DATA
-    return 0
+    from .report import Outcome, outcome_of
+
+    outcome = outcome_of(diag)
+    if outcome is Outcome.INFO_ONLY and exit_zero_on_info:
+        return 0
+    codes = {Outcome.PROBLEMS: 1, Outcome.INFO_ONLY: 2, Outcome.NO_DATA: _EXIT_NO_DATA}
+    return codes.get(outcome, 0)
 
 
 # ---------------------------------------------------------------------------
