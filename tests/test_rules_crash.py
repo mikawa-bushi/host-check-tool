@@ -171,6 +171,53 @@ class TestOomDetect:
         assert len(findings) <= 5
         store.close()
 
+    def test_rss_is_from_the_last_sample_that_had_one(self, tmp_path):
+        """Last samples without RSS (a process exiting) do not hide its size."""
+        store = make_db(tmp_path, hours=3.0)
+        proc_id = add_oom_scenario(
+            store,
+            name="bigapp",
+            die_at_hours=2.0,
+            total_hours=3.0,
+            rss_bytes=int(1.5 * _GB),
+        )
+        (last_ts,) = store.conn.execute(
+            "SELECT MAX(ts) FROM proc_samples WHERE proc_id = ?", (proc_id,)
+        ).fetchone()
+        store.conn.execute(
+            "UPDATE proc_samples SET rss = 0 WHERE proc_id = ? AND ts > ?",
+            (proc_id, last_ts - 300.0),
+        )
+        store.conn.commit()
+
+        (finding,) = OomKillRule().evaluate(store, _window(store))
+
+        assert finding.evidence["last_rss_bytes"] == int(1.5 * _GB)
+        store.close()
+
+    def test_rss_recorded_before_the_window_counts(self, tmp_path):
+        """RSS unreadable all through the window: the size from before it counts."""
+        store = make_db(tmp_path, hours=3.0)
+        proc_id = add_oom_scenario(
+            store,
+            name="bigapp",
+            die_at_hours=2.0,
+            total_hours=3.0,
+            rss_bytes=int(1.5 * _GB),
+        )
+        full = _window(store)
+        window = Window(start_ts=full.start_ts + _HOUR, end_ts=full.end_ts)
+        store.conn.execute(
+            "UPDATE proc_samples SET rss = NULL WHERE proc_id = ? AND ts >= ?",
+            (proc_id, window.start_ts),
+        )
+        store.conn.commit()
+
+        (finding,) = OomKillRule().evaluate(store, window)
+
+        assert finding.evidence["last_rss_bytes"] == int(1.5 * _GB)
+        store.close()
+
 
 # ---------------------------------------------------------------------------
 # Non-detect paths
