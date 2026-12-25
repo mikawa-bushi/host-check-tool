@@ -17,17 +17,19 @@ Design mirrors netdiag's ``cli.py`` where possible:
 
 from __future__ import annotations
 
+import codecs
 import errno
 import io
 import json
 import os
+import re
 import shlex
 import sqlite3
 import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator, NoReturn, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, NoReturn, Optional, TextIO
 
 import click
 
@@ -154,6 +156,26 @@ def _output_failed(path: object, reason: str) -> NoReturn:
     _fail(f"出力先を使えません: {path} ({reason})")
 
 
+def _stdout_problem() -> Optional[str]:
+    """Why stdout takes no output, or ``None`` when it does.
+
+    Asked after an ``OSError``, by writing one more line end: whether the failed
+    output is still in the buffer to be flushed again depends on its size.
+    """
+    try:
+        if sys.stdout is not None:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+    except OSError as exc:
+        return _reason(exc)
+    return None
+
+
+def _discard(stream: TextIO) -> None:
+    """Send what *stream* still holds, and is given from now on, nowhere."""
+    os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
 def _require_output(path: object, *, make_parents: bool = False) -> None:
     """Exit (code 4) before the work starts when *path* cannot be written."""
     problem = _output_problem(Path(path), make_parents=make_parents)
@@ -233,9 +255,7 @@ def _load_config(
     """
     from .config import load_config
 
-    for option, value in (("--config", config_path), ("--db", db_path)):
-        if value == "":
-            _fail(f"{option} に空の値は指定できません")
+    _refuse_empty(config=config_path, db=db_path)
     try:
         cfg = load_config(Path(config_path) if config_path is not None else None)
     except ValueError as exc:
@@ -328,9 +348,41 @@ def _use_ascii(flag: bool) -> bool:
     return flag or bool(os.environ.get("NO_COLOR")) or not _can_show_unicode()
 
 
-def _split_ids(value: Optional[str]) -> Optional[list[str]]:
+_NON_ASCII = re.compile("[^\x00-\x7f]+")
+
+
+def _echo_json(text: str) -> None:
+    """Print a JSON document so that it parses whatever encoding stdout has.
+
+    On a stdout that is not UTF-8 everything outside ASCII is written as
+    ``\\uXXXX``: a character EUC-JP or CP932 lacks would otherwise come out as
+    ``\\xb2``, which JSON does not know, and programs read JSON as UTF-8.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    if codecs.lookup(encoding).name != "utf-8":
+        text = _NON_ASCII.sub(lambda m: json.dumps(m.group())[1:-1], text)
+    click.echo(text)
+
+
+def _refuse_empty(**options: Optional[str]) -> None:
+    """Exit (code 4) when an option was given as an empty string.
+
+    An unset shell variable (``-o "$REPORT"``) must not silently be taken for
+    "not given".
+    """
+    for name, value in options.items():
+        if value == "":
+            _fail(f"--{name.replace('_', '-')} に空の値は指定できません")
+
+
+def _split_ids(option: str, value: Optional[str]) -> Optional[list[str]]:
     """``"A, B,"`` -> ``["A", "B"]`` for the ``--only`` / ``--skip`` options."""
-    return [s.strip() for s in value.split(",") if s.strip()] if value else None
+    if value is None:
+        return None
+    ids = [s.strip() for s in value.split(",") if s.strip()]
+    if not ids:
+        _fail(f"{option} に空の値は指定できません")
+    return ids
 
 
 def _parse_period(
@@ -487,6 +539,23 @@ class _HelpGroup(click.Group):
 
 
 class _ProcdiagGroup(_HelpGroup):
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        # Here and not in invoke: --help and --version write before it runs.
+        try:
+            return super().main(*args, **kwargs)
+        except OSError:
+            reason = _stdout_problem()
+            if reason is None:
+                raise
+        # What is still buffered would fail once more at interpreter exit, which
+        # prints "Exception ignored" and exits 120.
+        _discard(sys.stdout)
+        try:
+            _fail(f"標準出力に書き込めません ({reason})")
+        except OSError:  # ``>> log 2>&1``: stderr is on the same full disk
+            _discard(sys.stderr)
+            sys.exit(_EXIT_USAGE)
+
     # A mistake on the command line is a precondition error (4), not click's 2:
     # check and compare document 2 as "info only", so a wrapper would read a
     # mistyped option as a pass.
@@ -511,7 +580,7 @@ class _ProcdiagGroup(_HelpGroup):
                 if sys.stdout is not None:
                     sys.stdout.flush()
         except BrokenPipeError:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            _discard(sys.stdout)
             sys.exit(_EXIT_CLOSED_PIPE)
         except KeyboardInterrupt:
             # Not click's "Aborted!" with exit 1, which check and quick give to
@@ -561,12 +630,16 @@ def init(dir: str) -> None:
     """DIR に config.py と data/ ディレクトリを生成します (既定: カレントディレクトリ)。"""
     from .config import CONFIG_TEMPLATE
 
+    if not dir:
+        _fail("DIR に空の値は指定できません")
     target = Path(dir)
     config_path = target / "config.py"
     data_dir = target / "data"
     if os.path.exists(target) and not os.path.isdir(target):
         _fail(f"作成先がディレクトリではありません: {target}")
 
+    done = []
+    problem = None
     try:
         target.mkdir(parents=True, exist_ok=True)
         if config_path.exists():
@@ -575,15 +648,20 @@ def init(dir: str) -> None:
             )
         else:
             config_path.write_text(CONFIG_TEMPLATE, encoding="utf-8")
-            click.echo(f"config.py を生成しました: {config_path}")
+            done.append(f"config.py を生成しました: {config_path}")
 
         if data_dir.is_dir():
-            click.echo(f"data/ ディレクトリはすでに存在します: {data_dir}")
+            done.append(f"data/ ディレクトリはすでに存在します: {data_dir}")
         else:
             data_dir.mkdir()
-            click.echo(f"data/ ディレクトリを生成しました: {data_dir}")
+            done.append(f"data/ ディレクトリを生成しました: {data_dir}")
     except OSError as exc:
-        _fail(f"{target} に作成できません: {_reason(exc)}")
+        problem = _reason(exc)
+    # Not in the block above: a full stdout is an OSError too.
+    for line in done:
+        click.echo(line)
+    if problem is not None:
+        _fail(f"{target} に作成できません: {problem}")
     config = shlex.quote(str(config_path))
     click.echo(
         "\n次のステップ:\n"
@@ -636,7 +714,7 @@ def snapshot(
     items = snapshot_mod.run_snapshot(cfg)
     hostname = _host_label(cfg)
     if fmt == "json":
-        click.echo(snapshot_mod.render_json(items, hostname=hostname))
+        _echo_json(snapshot_mod.render_json(items, hostname=hostname))
     else:
         click.echo(
             snapshot_mod.render_text(
@@ -773,10 +851,11 @@ def check(
     from . import report as report_mod
     from .core.util import should_use_color
 
+    _refuse_empty(output=output)
     start, end = _parse_period(since, until)
     fmt = fmt or _FORMAT_BY_SUFFIX.get(Path(output or "").suffix.lower(), "text")
     cfg, resolved_db = _ensure_db_and_config(config_path, db_path)
-    only_ids, skip_ids = _split_ids(only), _split_ids(skip)
+    only_ids, skip_ids = _split_ids("--only", only), _split_ids("--skip", skip)
     _validate_rules(cfg, only_ids, skip_ids)
     if output:
         _require_output(output)
@@ -803,6 +882,8 @@ def check(
         _write_output(output, text)
         if not _is_quiet(quiet):
             click.echo(f"レポートを書き出しました: {output}")
+    elif fmt == "json":
+        _echo_json(text)
     else:
         click.echo(text)
 
@@ -856,6 +937,7 @@ def quick(
     )
     from .recorder import Recorder
 
+    _refuse_empty(out=out_dir)
     try:
         seconds = parse_duration(duration)
     except ValueError as exc:
@@ -1028,12 +1110,13 @@ def compare(
     from .compare import exit_code as compare_exit_code
     from .core.util import should_use_color
 
+    _refuse_empty(before=before_spec, after=after_spec, output=output)
     if dbs and db_path:
         _fail("--db と DB の位置引数は同時に指定できません")
     suffix = Path(output or "").suffix.lower()
     fmt = fmt or ("json" if _FORMAT_BY_SUFFIX.get(suffix) == "json" else "text")
     cfg = _load_config(config_path, db_path, uses_db=not dbs)
-    only_ids, skip_ids = _split_ids(only), _split_ids(skip)
+    only_ids, skip_ids = _split_ids("--only", only), _split_ids("--skip", skip)
     _validate_rules(cfg, only_ids, skip_ids)
     if output:
         _require_output(output)
@@ -1067,6 +1150,8 @@ def compare(
         _write_output(output, text)
         if not _is_quiet(quiet):
             click.echo(f"比較結果を書き出しました: {output}")
+    elif fmt == "json":
+        _echo_json(text)
     else:
         click.echo(text)
 
@@ -1099,7 +1184,7 @@ def status(db_path: Optional[str], config_path: Optional[str], fmt: str) -> None
         info = collect_status(store)
 
     if fmt == "json":
-        click.echo(json.dumps(info, ensure_ascii=False, indent=2))
+        _echo_json(json.dumps(info, ensure_ascii=False, indent=2))
         return
 
     counts = info["counts"]
@@ -1171,6 +1256,7 @@ def bundle(
     from .bundle import create_bundle, default_bundle_name
     from .core.util import humanize_bytes
 
+    _refuse_empty(out=out_path)
     cfg = _load_config(config_path, db_path)
     out = Path(out_path or default_bundle_name(socket.gethostname()))
     _require_output(out, make_parents=True)
@@ -1324,6 +1410,7 @@ def export(
     from .export import export_rows
     from .storage import Storage
 
+    _refuse_empty(out=out_path)
     _cfg, resolved_db = _ensure_db_and_config(config_path, db_path)
     table = "sys_samples" if rollup == "raw" else "sys_rollup_1m"
     if out_path != "-":
@@ -1379,6 +1466,7 @@ def prune(
     from .core.util import parse_duration
     from .storage import Storage
 
+    _refuse_empty(raw=raw_retention, rollup=rollup_retention)
     cfg, resolved_db = _ensure_db_and_config(config_path, db_path)
     raw = raw_retention or cfg.retention.raw
     rollup = rollup_retention or cfg.retention.rollup
@@ -1526,7 +1614,7 @@ def doctor(
     degraded_count = sum(1 for c in checks if c.status == "degraded")
 
     if fmt == "json":
-        click.echo(
+        _echo_json(
             json.dumps([c.to_dict() for c in checks], ensure_ascii=False, indent=2)
         )
     else:
