@@ -314,6 +314,28 @@ class TestOutputPath:
         ]
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["check", "--db", "{good}", "-o", "{link}"],
+        ["compare", "{good}", "{after}", "-o", "{link}"],
+        ["export", "--db", "{good}", "--out", "{link}"],
+        ["bundle", "--db", "{good}", "--out", "{link}"],
+    ],
+    ids=["check", "compare", "export", "bundle"],
+)
+def test_a_link_into_a_missing_folder_is_refused_and_kept(
+    runner, tmp_path, good_db, args
+):
+    after = tmp_path / "after.db"
+    shutil.copy(good_db, after)
+    link = tmp_path / "latest.out"
+    link.symlink_to("usb-not-mounted/report.out")
+    argv = [a.format(good=good_db, after=after, link=link) for a in args]
+    _assert_refused(runner.invoke(cli, argv))
+    assert link.is_symlink()
+
+
 class TestPathThatCannotBeLookedUp:
     """A path the system cannot look up gets the one-line error on every Python.
 
