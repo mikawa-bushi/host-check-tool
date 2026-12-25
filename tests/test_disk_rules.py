@@ -2632,3 +2632,82 @@ class TestGrowthOfAnotherFilesystemUnderThePath:
         assert diag.findings == []
         (waits,) = diag.skipped_rules
         assert waits.remaining_hours == pytest.approx(4.0, abs=0.1)
+
+
+class TestTimeAMediumWasUnplugged:
+    @staticmethod
+    def _stick(start, hours, used_gib, *, plugged):
+        return _grown(
+            start,
+            64,
+            lambda m: used_gib(m / 60),
+            hours=hours,
+            mountpoint="/media/usb",
+            cut=[
+                (int(a * 60), int(b * 60))
+                for (_, a), (b, _) in zip(plugged, plugged[1:])
+            ],
+        )
+
+    def test_it_does_not_count_towards_the_six_hours(self, tmp_path):
+        store, start = _recording(tmp_path, 9)
+        _disk(
+            store,
+            self._stick(
+                start,
+                8.1,
+                lambda h: 20 if h < 8.05 else 30,
+                plugged=[(0, 0.1), (8, 8.1)],
+            ),
+        )
+
+        diag = _run(store, "DISK-FULL-01")
+
+        assert diag.findings == []
+        assert _pending(diag) == {
+            ("DISK-FULL-01", "/media/usb"): pytest.approx(5.8, abs=0.1)
+        }
+
+    def test_a_stick_that_fills_whenever_it_is_plugged_in_is_forecast(self, tmp_path):
+        store, start = _recording(tmp_path, 60)
+        _disk(
+            store,
+            self._stick(
+                start,
+                60,
+                lambda h: 10 + h / 2,
+                plugged=[(0, 4), (24, 28), (48, 60)],
+            ),
+        )
+
+        (f,) = _found(_run(store, "DISK-FULL-01"), "DISK-FULL-01")
+
+        assert f.evidence["days_left"] == pytest.approx(2.0, rel=0.05)
+
+    def test_a_pc_that_is_off_at_night_keeps_its_forecast(self, tmp_path):
+        """Three hours a day on four days: twelve hours recorded."""
+        store = make_db(tmp_path, hours=75)
+        _recordings.append(store)
+        start = time.time() - 75 * _HOUR - 120
+        days = [(24 * d, 24 * d + 3) for d in range(4)]
+        for on, off in days:
+            add_sys_baseline(
+                store, hours=off - on + 1 / 60, start_ts=start + on * _HOUR
+            )
+        _disk(store, self._stick(start, 75, lambda h: 30 + h / 5, plugged=days))
+
+        diag = _run(store, "DISK-FULL-01")
+
+        (f,) = _found(diag, "DISK-FULL-01")
+        assert diag.quality.span_hours == pytest.approx(12, abs=0.1)
+        assert f.evidence["days_left"] == pytest.approx(19 / 4.8, rel=0.05)
+        assert _pending(diag) == {}
+
+    def test_a_slower_disk_interval_later_on_is_not_an_absence(self, tmp_path):
+        store, start = _recording(tmp_path, 24)
+        rows = _steady(start, 24, gb_h=1)
+        _disk(store, rows[:180] + rows[180::60])
+
+        (f,) = _found(_run(store, "DISK-FULL-01"), "DISK-FULL-01")
+
+        assert f.evidence["days_left"] == pytest.approx(56 / 24, rel=0.05)

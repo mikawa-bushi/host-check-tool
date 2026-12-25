@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import math
+import statistics
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 from ..core import (
@@ -331,8 +332,26 @@ def _forecast(
     return forecast_full(series, capacity, min_points=3), hours
 
 
+# A step between two rows of a mount over this many times the usual step around
+# it is time the mount was away (a stick that was unplugged).  The usual step is
+# the median of this many on each side, as ``disk_interval`` may change.
+_AWAY_FACTOR = 3.0
+_NEARBY_STEPS = 8
+
+
 def _recorded_hours(rows: list, window: Window) -> float:
-    return window.observed_hours_between(rows[0]["ts"], rows[-1]["ts"])
+    """The hours recorded with the mount there, from its first row to its last."""
+    stamps = [r["ts"] for r in rows]
+    hours = window.observed_hours_between(stamps[0], stamps[-1])
+    steps = [b - a for a, b in zip(stamps, stamps[1:])]
+    usual = statistics.median(steps) if steps else 0.0
+    for i, step in enumerate(steps):
+        if step > _AWAY_FACTOR * usual:
+            nearby = steps[max(0, i - _NEARBY_STEPS) : i]
+            nearby += steps[i + 1 : i + 1 + _NEARBY_STEPS]
+            if step > _AWAY_FACTOR * statistics.median(nearby):
+                hours -= window.observed_hours_between(stamps[i], stamps[i + 1])
+    return hours
 
 
 _FORECAST_PART = "残り日数の予測"
