@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -10,7 +11,6 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
-from pydantic import BaseModel
 from synth import add_sys_baseline, make_db
 
 from procdiag import config as config_module
@@ -320,11 +320,11 @@ MODELS = [
 ]
 
 
-def _float_fields(model: type[BaseModel]) -> list[str]:
+def _float_fields(model: type) -> list[str]:
     return [
         name
-        for name, field in model.model_fields.items()
-        if float in typing.get_args(field.annotation) or field.annotation is float
+        for name, kind in typing.get_type_hints(model).items()
+        if float in typing.get_args(kind) or kind is float
     ]
 
 
@@ -404,7 +404,7 @@ def test_config_module_has_no_other_float_model():
     models = [
         obj
         for obj in vars(config_module).values()
-        if isinstance(obj, type) and issubclass(obj, BaseModel) and obj is not BaseModel
+        if isinstance(obj, type) and dataclasses.is_dataclass(obj)
     ]
     assert {m for m in models if _float_fields(m)} <= set(MODELS)
 

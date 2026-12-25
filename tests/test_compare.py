@@ -156,8 +156,8 @@ class TestMeasuredRows:
         assert exit_code(cmp) == 1
 
     def test_threshold_comes_from_the_configured_rule(self):
-        cfg = ProcdiagConfig.model_validate(
-            {"rules": {"overrides": {"MEM-LEAK-01": {"slope_warning_mb_h": 5.0}}}}
+        cfg = ProcdiagConfig(
+            rules={"overrides": {"MEM-LEAK-01": {"slope_warning_mb_h": 5.0}}}
         )
         cmp = build_comparison(
             _side(
