@@ -53,6 +53,11 @@ def _sample(ts, proc_id, pid, *, rss, fds=40, threads=10, pss=None):
     )
 
 
+def _flat_columns(stamps):
+    """A process of ``Storage.proc_rollup_columns()`` whose RSS never changes."""
+    return {"ts_min": tuple(stamps), "rss_avg": (1,) * len(stamps)}
+
+
 def _register(store, name, cmdline, ts):
     proc_id = store.proc_id_for(
         name=name, cmdline_hash=f"hash:{cmdline}", cmdline_sample=cmdline, ts=ts
@@ -125,9 +130,10 @@ class TestOneLeakingWorkerAmongIdenticalWorkers:
 
     def test_the_pss_precheck_picks_the_leaking_workers_program(self, tmp_path):
         store, (proc_id,) = self._pool(tmp_path)
-        rows = store.rows("proc_rollup_1m", since=time.time() - 6 * _HOUR)
+        now = time.time()
+        processes = store.proc_rollup_columns(now - 6 * _HOUR, now)
 
-        assert select_pss_targets(rows) == [proc_id]
+        assert select_pss_targets(processes) == [proc_id]
         store.close()
 
     def test_only_the_leaking_workers_pss_confirms_its_leak(self, tmp_path):
@@ -213,9 +219,10 @@ class TestEveryWorkerOfAPoolLeaks:
 
     def test_the_pss_precheck_names_the_program_once(self, tmp_path):
         store, (proc_id,) = self._pool(tmp_path)
-        rows = store.rows("proc_rollup_1m", since=time.time() - 6 * _HOUR)
+        now = time.time()
+        processes = store.proc_rollup_columns(now - 6 * _HOUR, now)
 
-        assert select_pss_targets(rows) == [proc_id]
+        assert select_pss_targets(processes) == [proc_id]
         store.close()
 
     def test_a_pid_is_not_counted_as_another_process_of_itself(self):
@@ -505,12 +512,12 @@ class TestWorkerThatStartsNearTheEndOfARecording:
     def test_a_process_seen_once_a_minute_before_the_end_may_still_be_running(self):
         end = 100_000.0
 
-        def row(proc_id, pid, ts):
-            return {"proc_id": proc_id, "pid": pid, "ts_min": ts, "rss_avg": 1.0}
-
         instances = proc_instances(
-            [row(1, 1, end - 60), row(1, 2, end - 60), row(1, 2, end)]
-            + [row(2, 9, end - 3600 + 60 * k) for k in range(61)],
+            {
+                (1, 1): _flat_columns([end - 60]),
+                (1, 2): _flat_columns([end - 60, end]),
+                (2, 9): _flat_columns([end - 3600 + 60 * k for k in range(61)]),
+            },
             "rss_avg",
         )
 
@@ -525,16 +532,19 @@ class TestWorkerThatStartsNearTheEndOfARecording:
         step = 300.0
         end = 100_000.0
 
-        def rows(proc_id, pid, first, last, every):
-            ts = first
-            while ts <= last:
-                yield {"proc_id": proc_id, "pid": pid, "ts_min": ts, "rss_avg": 1.0}
-                ts += every
+        def sampled(first, last, every):
+            stamps = []
+            while first <= last:
+                stamps.append(first)
+                first += every
+            return _flat_columns(stamps)
 
         instances = proc_instances(
-            list(rows(1, 1000, end - 6 * 3600, end - seconds_before_end, step))
-            + list(rows(1, 1001, end - 180, end, step))
-            + list(rows(2, 2000, end - 6 * 3600, end, 60.0)),
+            {
+                (1, 1000): sampled(end - 6 * 3600, end - seconds_before_end, step),
+                (1, 1001): sampled(end - 180, end, step),
+                (2, 2000): sampled(end - 6 * 3600, end, 60.0),
+            },
             "rss_avg",
         )
 

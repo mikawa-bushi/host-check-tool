@@ -108,7 +108,7 @@ class FdLeakRule(MeasuredRule):
 
     def observe(self, store: "Storage", window: Window) -> list[Observation]:
         return proc_trend_observations(
-            store.rows("proc_rollup_1m", since=window.start_ts, until=window.end_ts),
+            store.proc_rollup_columns(window.start_ts, window.end_ts),
             store.proc_identities(),
             "fds_max",
             min_span_hours=self.min_observation_hours,
@@ -224,7 +224,7 @@ class ThreadLeakRule(MeasuredRule):
 
     def observe(self, store: "Storage", window: Window) -> list[Observation]:
         return proc_trend_observations(
-            store.rows("proc_rollup_1m", since=window.start_ts, until=window.end_ts),
+            store.proc_rollup_columns(window.start_ts, window.end_ts),
             store.proc_identities(),
             "threads_max",
             min_span_hours=self.min_observation_hours,

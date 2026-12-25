@@ -195,6 +195,34 @@ class TestOomDetect:
         assert finding.evidence["last_rss_bytes"] == int(1.5 * _GB)
         store.close()
 
+    def test_a_process_missing_from_some_samples_is_one_process(self, tmp_path):
+        """Samples that missed it in the middle do not cut its lifetime short."""
+        store = make_db(tmp_path, hours=3.0)
+        proc_id = add_oom_scenario(
+            store,
+            name="bigapp",
+            die_at_hours=2.0,
+            total_hours=3.0,
+            rss_bytes=int(1.5 * _GB),
+        )
+        first_ts, last_ts = store.conn.execute(
+            "SELECT MIN(ts), MAX(ts) FROM proc_samples WHERE proc_id = ?", (proc_id,)
+        ).fetchone()
+        store.conn.execute(
+            "INSERT INTO proc_samples (ts, proc_id, pid, rss)"
+            " SELECT ts, proc_id + 1, 1, 1 FROM proc_samples"
+        )
+        store.conn.execute(
+            "DELETE FROM proc_samples WHERE proc_id = ? AND ts BETWEEN ? AND ?",
+            (proc_id, last_ts - 900.0, last_ts - 300.0),
+        )
+        store.conn.commit()
+
+        (finding,) = OomKillRule().evaluate(store, _window(store))
+
+        assert finding.detected_at == (first_ts, last_ts)
+        store.close()
+
     def test_rss_recorded_before_the_window_counts(self, tmp_path):
         """RSS unreadable all through the window: the size from before it counts."""
         store = make_db(tmp_path, hours=3.0)

@@ -683,6 +683,9 @@ class Storage:
         self._rows_cache: Optional[Dict[tuple, List[sqlite3.Row]]] = (
             {} if read_only else None
         )
+        self._proc_columns_cache: Optional[Dict[tuple, Dict]] = (
+            {} if read_only else None
+        )
 
     # ------------------------------------------------------------------
     # Schema versioning / migrations
@@ -1364,6 +1367,12 @@ class Storage:
         rows = self.conn.execute("SELECT key, value FROM meta").fetchall()
         return {r["key"]: r["value"] for r in rows}
 
+    def _tables(self, table: str) -> List[str]:
+        """The tables whose rows together are what reading *table* returns."""
+        if table == "proc_rollup_1m" and self.has_table("proc_pid_rollup_1m"):
+            return [table, "proc_pid_rollup_1m"]
+        return [table]
+
     def _selects(self, table: str) -> List[str]:
         """The SELECTs whose rows together are what reading *table* returns.
 
@@ -1469,6 +1478,44 @@ class Storage:
             self._rows_cache[cache_key] = result
         return result
 
+    def proc_rollup_columns(
+        self, since: float, until: float
+    ) -> Dict[Tuple[int, Optional[int]], Dict[str, tuple]]:
+        """The 1-minute rollup of each process, as columns in time order.
+
+        ``{(proc_id, pid): {"ts_min": ..., "rss_avg": ..., "fds_max": ...,
+        "threads_max": ...}}``.  The pid is None for the rows rolled up per
+        program before schema 5.  Cached like :meth:`rows`, so that the leak
+        rules sort the rows of a long recording by process once between them.
+        """
+        cache_key = (since, until)
+        if self._proc_columns_cache is not None:
+            cached = self._proc_columns_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        columns = ("ts_min", "rss_avg", "fds_max", "threads_max")
+        listed = ", ".join(columns)
+        window, params = _window_filter("ts_min", since, until)
+        # Plain tuples: a sqlite3.Row per row would cost as much as the query.
+        cursor = self.conn.cursor()
+        cursor.row_factory = None
+        by_process: Dict[Tuple[int, Optional[int]], List[tuple]] = defaultdict(list)
+        for table in self._tables("proc_rollup_1m"):
+            pid = "NULL" if table == "proc_rollup_1m" else "pid"
+            for row in cursor.execute(
+                f"SELECT proc_id, {pid}, {listed} FROM {table} WHERE 1=1{window}"
+                " ORDER BY ts_min",
+                params,
+            ):
+                by_process[row[:2]].append(row)
+        result = {
+            process: dict(zip(columns, tuple(zip(*rows))[2:]))
+            for process, rows in by_process.items()
+        }
+        if self._proc_columns_cache is not None:
+            self._proc_columns_cache[cache_key] = result
+        return result
+
     def counts(self) -> Dict[str, Any]:
         """Return per-table row counts and the DB file size in bytes.
 
@@ -1510,17 +1557,21 @@ class Storage:
         """
         ts_col = _ts_column(table)
         window, params = _window_filter(ts_col, since, until)
-        q = (
-            f"SELECT MIN({ts_col}) AS lo, MAX({ts_col}) AS hi"
-            f" FROM {self._source(table)} WHERE 1=1{window}"
-        )
         if before is not None:
-            q += f" AND {ts_col} < ?"
+            window += f" AND {ts_col} < ?"
             params.append(before)
-        row = self.conn.execute(q, params).fetchone()
-        if row is None or row["lo"] is None:
-            return None
-        return float(row["lo"]), float(row["hi"])
+        # One aggregate per SELECT: SQLite takes a lone MIN or MAX from the end
+        # of the index, but reads every row in range for the two together.
+        rows = [
+            self.conn.execute(
+                f"SELECT (SELECT MIN({ts_col}) {source}), (SELECT MAX({ts_col}) {source})",
+                params * 2,
+            ).fetchone()
+            for source in (
+                f"FROM {name} WHERE 1=1{window}" for name in self._tables(table)
+            )
+        ]
+        return _span((float(lo), float(hi)) for lo, hi in rows if lo is not None)
 
     def self_cpu_stats(
         self, since: Optional[float] = None, until: Optional[float] = None

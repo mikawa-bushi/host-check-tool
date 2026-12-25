@@ -659,16 +659,14 @@ class Recorder:
 
         now = time.time()
         try:
-            proc_rows = self._storage.rows(
-                "proc_rollup_1m",
-                since=now - PSS_PRECHECK_WINDOW_HOURS * 3600.0,
-                until=now,
+            processes = self._storage.proc_rollup_columns(
+                now - PSS_PRECHECK_WINDOW_HOURS * 3600.0, now
             )
         except Exception:
             logger.exception("PSS事前チェック: proc_rollup_1m 読み取り例外")
             return
 
-        ranked = select_pss_targets(proc_rows)
+        ranked = select_pss_targets(processes)
         new_targets = set(ranked)
         if new_targets != set(sampler.pss_targets):
             labels = [f"proc_id={pid} name={self._proc_label(pid)}" for pid in ranked]

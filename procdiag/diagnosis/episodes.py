@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Iterable, Sequence
 
-from .trend import find_sustained_episodes
+from .trend import find_sustained_episodes, positive_steps
 
 MINUTE = 60.0
 HELD_SHARE = 0.5
@@ -25,7 +25,7 @@ def sample_interval(timestamps: Sequence[float]) -> float:
     The median step, so recording gaps do not stretch it.  One minute when
     there are fewer than two distinct timestamps.
     """
-    steps = sorted(b - a for a, b in zip(timestamps, timestamps[1:]) if b > a)
+    steps = positive_steps(timestamps)
     return steps[len(steps) // 2] if steps else MINUTE
 
 

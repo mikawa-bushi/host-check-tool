@@ -53,7 +53,7 @@ from __future__ import annotations
 import bisect
 import itertools
 import re
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 from .. import kernlog
 from ..core import (
@@ -100,6 +100,78 @@ def _oom_line_pid(line: str) -> Optional[int]:
 # ---------------------------------------------------------------------------
 # OOM-KILL-01 Rule
 # ---------------------------------------------------------------------------
+
+
+class _ProcessSpan(NamedTuple):
+    """The first and last sample of one process in the window."""
+
+    proc_id: int
+    pid: int
+    first_ts: float
+    last_ts: float
+
+
+def _process_spans(store: "Storage", window: Window) -> list[_ProcessSpan]:
+    """Every process sampled in *window*, ordered by ``(proc_id, pid)``.
+
+    ``GROUP BY proc_id, pid`` would sort every sample of the window.  Grouped
+    by ``ts``, the order of the primary key, nothing is sorted.
+    """
+    spans: dict[str, list[float]] = {}  # "proc_id pid" -> [first ts, last ts]
+    listed, running, seen_ts = None, set(), 0.0
+    for ts, now_listed in store.conn.execute(
+        "SELECT ts, group_concat(proc_id || ' ' || pid) FROM proc_samples "
+        "WHERE ts >= ? AND ts <= ? GROUP BY ts ORDER BY ts",
+        (window.start_ts, window.end_ts),
+    ):
+        if now_listed != listed:
+            now_running = set(now_listed.split(","))
+            for process in running - now_running:
+                spans[process][1] = seen_ts
+            for process in now_running - running:
+                spans.setdefault(process, [ts, ts])
+            listed, running = now_listed, now_running
+        seen_ts = ts
+    for process in running:
+        spans[process][1] = seen_ts
+    return sorted(
+        _ProcessSpan(*map(int, process.split()), first_ts, last_ts)
+        for process, (first_ts, last_ts) in spans.items()
+    )
+
+
+def _last_rss(
+    store: "Storage", spans: list[_ProcessSpan]
+) -> dict[tuple[int, int], int]:
+    """RSS of each process's last sample that has one, by ``(proc_id, pid)``.
+
+    A process that never had one (a kernel thread) is left out.
+    """
+    found: dict[tuple[int, int], int] = {}
+    without: list[_ProcessSpan] = []
+    for span in spans:
+        row = store.conn.execute(
+            "SELECT rss FROM proc_samples WHERE ts = ? AND proc_id = ? AND pid = ?",
+            (span.last_ts, span.proc_id, span.pid),
+        ).fetchone()
+        if row["rss"] is not None and row["rss"] > 0:
+            found[span.proc_id, span.pid] = int(row["rss"])
+        else:
+            without.append(span)
+    if without:
+        # One pass over the table for all of them.  A search back in time for
+        # each would read it all again for every kernel thread.
+        wanted = ", ".join(f"({span.proc_id}, {span.pid})" for span in without)
+        for proc_id, pid, _ts, rss in store.conn.execute(
+            # SQLite takes the bare rss from the row that has the MAX(ts).  The
+            # index holds no rss, so going through it is slower than the table.
+            "SELECT proc_id, pid, MAX(ts), rss FROM proc_samples NOT INDEXED "
+            f"WHERE ts <= ? AND (proc_id, pid) IN (VALUES {wanted}) AND rss > 0 "
+            "GROUP BY proc_id, pid",
+            (max(span.last_ts for span in without),),
+        ):
+            found[proc_id, pid] = int(rss)
+    return found
 
 
 @register
@@ -175,18 +247,6 @@ class OomKillRule(Rule):
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run OOM-KILL-01 against the observation window."""
-        proc_rows = store.conn.execute(
-            "SELECT proc_id, pid, MIN(ts) AS first_ts, MAX(ts) AS last_ts, "
-            "MAX(CASE WHEN rss > 0 THEN ts END) AS rss_ts "
-            "FROM proc_samples "
-            "WHERE ts >= ? AND ts <= ? "
-            "GROUP BY proc_id, pid",
-            (window.start_ts, window.end_ts),
-        ).fetchall()
-
-        if not proc_rows:
-            return []
-
         sys_rows = store.rows(
             "sys_samples",
             since=window.start_ts,
@@ -208,6 +268,15 @@ class OomKillRule(Rule):
             if store.has_table("kernel_events")
             else []
         )
+        # Reading every process sample is the expensive part, and only a crisis
+        # or a kernel line can make one of them a finding.
+        largest_total = max(
+            (self._estimate_mem_total(row) or 0 for row in sys_rows), default=0
+        )
+        if not oom_lines and not self._find_crisis_indicator(
+            sys_rows, sys_ts_list, window.start_ts, window.end_ts, largest_total
+        ):
+            return []
         identities = store.proc_identities()
 
         # The kernel's line names the process it killed, also one its supervisor
@@ -215,60 +284,61 @@ class OomKillRule(Rule):
         # one that was replaced by another of its program was not, for all we
         # know, killed.  The program's span from its first process, not that
         # process's own lifetime, tells a short-lived helper from a service.
-        by_program: dict[int, list] = {}
-        for proc_row in proc_rows:
-            by_program.setdefault(proc_row["proc_id"], []).append(proc_row)
-        candidates: list[tuple] = []  # (proc_row, kernel_line, program_first_ts)
+        by_program: dict[int, list[_ProcessSpan]] = {}
+        for span in _process_spans(store, window):
+            by_program.setdefault(span.proc_id, []).append(span)
+        # (process, kernel line, first sample of its program, memory, crisis)
+        candidates: list[tuple] = []
         for processes in by_program.values():
-            last = max(processes, key=lambda proc: proc["last_ts"])
-            program_first_ts = min(proc["first_ts"] for proc in processes)
-            for proc_row in processes:
-                kernel_line = self._kernel_line(oom_lines, proc_row)
-                if kernel_line is not None or proc_row is last:
-                    candidates.append((proc_row, kernel_line, program_first_ts))
+            last = max(processes, key=lambda span: span.last_ts)
+            program_first_ts = min(span.first_ts for span in processes)
+            for span in processes:
+                kernel_line = self._kernel_line(oom_lines, span)
+                if kernel_line is None and span is not last:
+                    continue
 
+                # --- Condition 1: recording continued after it disappeared ---
+                if window.end_ts - span.last_ts <= self.gap_threshold_s:
+                    continue
+
+                # --- Condition 2: not a short-lived helper ---
+                program_lifetime = span.last_ts - program_first_ts
+                if kernel_line is None and program_lifetime < self.min_lifetime_s:
+                    continue
+
+                # --- Condition 4: memory crisis correlated with disappearance ---
+                mem_total = self._estimate_mem_total(
+                    self._nearest_sys_sample(span.last_ts, sys_rows, sys_ts_list)
+                )
+                crisis = (
+                    self._find_crisis_indicator(
+                        sys_rows,
+                        sys_ts_list,
+                        span.last_ts - self.crisis_window_before_s,
+                        span.last_ts + self.crisis_window_after_s,
+                        mem_total,
+                    )
+                    if mem_total
+                    else None
+                )
+                if kernel_line is None and crisis is None:
+                    continue
+                candidates.append(
+                    (span, kernel_line, program_first_ts, mem_total, crisis)
+                )
+
+        last_rss_of = _last_rss(store, [span for span, *_ in candidates])
         findings: list[Finding] = []
-        for proc_row, kernel_line, program_first_ts in candidates:
-            proc_id = proc_row["proc_id"]
-            pid = proc_row["pid"]
-            first_ts: float = proc_row["first_ts"]
-            last_ts: float = proc_row["last_ts"]
-
-            # --- Condition 1: recording continued after the process disappeared ---
-            gap = window.end_ts - last_ts
-            if gap <= self.gap_threshold_s:
+        for span, kernel_line, program_first_ts, mem_total, crisis in candidates:
+            proc_id, pid, first_ts, last_ts = span
+            # --- Condition 3: process was a significant memory consumer ---
+            last_rss = last_rss_of.get((proc_id, pid), 0)
+            if kernel_line is None and last_rss < mem_total * self.min_rss_fraction:
                 continue
 
-            # --- Condition 2: not a short-lived helper ---
+            gap = window.end_ts - last_ts
             lifetime = last_ts - first_ts
             program_lifetime = last_ts - program_first_ts
-            if kernel_line is None and program_lifetime < self.min_lifetime_s:
-                continue
-
-            # --- Condition 3: process was a significant memory consumer ---
-            # --- Condition 4: memory crisis correlated with disappearance ---
-            last_rss = self._last_rss(store, proc_row, window.start_ts)
-            mem_total = self._estimate_mem_total(
-                self._nearest_sys_sample(last_ts, sys_rows, sys_ts_list)
-            )
-            crisis = (
-                self._find_crisis_indicator(
-                    sys_rows,
-                    sys_ts_list,
-                    last_ts - self.crisis_window_before_s,
-                    last_ts + self.crisis_window_after_s,
-                    mem_total,
-                )
-                if mem_total
-                else None
-            )
-            if kernel_line is None and (
-                not mem_total
-                or last_rss < mem_total * self.min_rss_fraction
-                or crisis is None
-            ):
-                continue
-
             identity = identities.get(proc_id)
             process_name = identity.name if identity else f"proc_{proc_id}"
 
@@ -343,9 +413,9 @@ class OomKillRule(Rule):
 
         return findings
 
-    def _kernel_line(self, oom_lines: list, proc_row) -> Optional[str]:
-        """The recorded kernel OOM line naming *proc_row*'s PID around its end."""
-        last_ts = proc_row["last_ts"]
+    def _kernel_line(self, oom_lines: list, span: _ProcessSpan) -> Optional[str]:
+        """The recorded kernel OOM line naming the process's PID around its end."""
+        last_ts = span.last_ts
         return next(
             (
                 row["message"]
@@ -353,30 +423,10 @@ class OomKillRule(Rule):
                 if last_ts - self.crisis_window_before_s
                 <= row["ts"]
                 <= last_ts + self.crisis_window_after_s
-                and _oom_line_pid(row["message"]) == proc_row["pid"]
+                and _oom_line_pid(row["message"]) == span.pid
             ),
             None,
         )
-
-    @staticmethod
-    def _last_rss(store: "Storage", proc_row, window_start: float) -> int:
-        """RSS of the process's last sample that has one (0 when none does)."""
-        if proc_row["rss_ts"] is not None:
-            row = store.conn.execute(
-                "SELECT rss FROM proc_samples WHERE ts = ? AND proc_id = ? AND pid = ?",
-                (proc_row["rss_ts"], proc_row["proc_id"], proc_row["pid"]),
-            ).fetchone()
-        else:
-            # Only a sample from before the window can have one.  Searching
-            # back from the process's last sample instead walks the whole table
-            # for a process whose RSS is always 0 (a kernel thread).
-            row = store.conn.execute(
-                "SELECT rss FROM proc_samples "
-                "WHERE proc_id = ? AND pid = ? AND ts < ? AND rss > 0 "
-                "ORDER BY ts DESC LIMIT 1",
-                (proc_row["proc_id"], proc_row["pid"], window_start),
-            ).fetchone()
-        return int(row["rss"]) if row else 0
 
     # ------------------------------------------------------------------
     # Internal helpers
