@@ -340,7 +340,7 @@ class TestSelfMeter:
         # Drive the clock forward; all calls should be over budget.
         mono_base = 1000.0
         result = None
-        for i in range(65):
+        for i in range(125):
             event = meter.update(mono_base + i)
             if event is not None:
                 result = event
@@ -360,7 +360,7 @@ class TestSelfMeter:
         meter.sample = fake_sample  # type: ignore[method-assign]
 
         mono_base = 2000.0
-        for i in range(65):
+        for i in range(125):
             meter.update(mono_base + i)
 
         assert meter.factor > 1.0
@@ -380,7 +380,7 @@ class TestSelfMeter:
 
         mono_base = 3000.0
         throttled = False
-        for i in range(70):
+        for i in range(130):
             event = meter.update(mono_base + i)
             if event == "throttle_down":
                 throttled = True
@@ -397,7 +397,7 @@ class TestSelfMeter:
         restore_event = None
         for j in range(700):
             # Clock advances at 1 s per tick from the point after throttle
-            event = meter.update(mono_base + 70 + j)
+            event = meter.update(mono_base + 130 + j)
             if event == "throttle_restore":
                 restore_event = event
                 break
@@ -421,9 +421,25 @@ class TestSelfMeterWarmup:
 
     def test_sustained_overhead_after_warmup_still_throttles(self):
         meter = self._meter(warmup_sec=60.0)
+        events = [meter.update(1000.0 + i) for i in range(122)]
+        assert events.index("throttle_down") == 120
+
+    def test_without_warmup_the_first_full_window_is_judged(self):
+        meter = self._meter(warmup_sec=0.0)
         events = [meter.update(1000.0 + i) for i in range(62)]
         assert events.index("throttle_down") == 60
 
-    def test_zero_warmup_restores_immediate_judgement(self):
-        meter = self._meter(warmup_sec=0.0)
-        assert meter.update(1000.0) == "throttle_down"
+    @pytest.mark.parametrize("busy_at", [60, 61, 90, 119])
+    def test_one_busy_second_after_warmup_is_not_an_overhead(self, busy_at):
+        """0.4% on average with a 3% second, the shape of a normal process scan."""
+        meter = self._meter(warmup_sec=60.0)
+        events = []
+        for i in range(300):
+            cpu = 3.0 if i == busy_at else 0.4
+            meter.sample = lambda: (cpu, 1024)  # type: ignore[method-assign]
+            events.append(meter.update(1000.0 + i))
+        assert events == [None] * 300
+
+    def test_a_meter_updated_less_than_once_a_window_still_throttles(self):
+        meter = self._meter(warmup_sec=60.0)
+        assert "throttle_down" in [meter.update(1000.0 + 90.0 * i) for i in range(4)]

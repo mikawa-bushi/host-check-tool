@@ -492,7 +492,8 @@ Tier-1 の各ティックで `SystemSnapshot` を評価:
 
 ### SelfMeter — 自己計測と自動減速
 
-- 60 秒スライディングウィンドウで procdiag 自身の CPU 使用率を移動平均
+- 60 秒スライディングウィンドウで procdiag 自身の CPU 使用率を移動平均。起動から `warmup_sec` (既定 60 秒) は平均に入れず、
+  そのあと 60 秒分がそろってから判定する (既定では記録開始の 2 分後から。1 回の走査で CPU を使った 1 秒だけでは減速しない)
 - 平均が `overhead_budget_pct` (既定 1%) を超えると Tier-2b 間隔を `throttle_factor` 倍 (既定 1.5 倍) に広げ、
   超えたままなら 1 分ごとにさらに広げる。`throttle_max_interval` (既定 60 秒) で止める。`process_interval` が
   それより長いときは広げない (短くもしない)
