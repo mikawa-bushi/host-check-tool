@@ -36,6 +36,7 @@ from .config import DEFAULT_CONFIG_PATH, ProcdiagConfig, config_trust_problem
 from .core.util import GiB, MiB, storable_text
 from .mounts import unmounted_disk
 from .output import read_only_filesystem
+from .samplers.disk import _filesystem_uuids
 from .samplers.thermal import ThermalSampler
 
 # ---------------------------------------------------------------------------
@@ -48,7 +49,8 @@ class DoctorCheck:
     """Result of a single observability check."""
 
     name: str  # "psi", "cgroup_v2", "root", "io_counters", "smaps",
-    #            "journal", "sensors", "db_disk", "config_security", "budget"
+    #            "journal", "sensors", "disk_uuid", "db_disk",
+    #            "config_security", "budget"
     label: str  # 日本語表示名
     status: str  # "ok" | "degraded" | "info"
     detail: str  # 日本語。降格時は §2.1 の「降格時の挙動」に相当する影響説明
@@ -197,6 +199,24 @@ def _check_sensors() -> _Outcome:
     return (
         "info",
         "CPU の温度センサなし — THERMAL-01 (サーマルスロットリング検出) は無効になります",
+    )
+
+
+@_doctor_check(
+    "disk_uuid", "ディスクの見分け", what="ディスクの見分け", on_error="info"
+)
+def _check_disk_uuid() -> _Outcome:
+    """Check whether the disk sampler can record each filesystem's UUID."""
+    if _filesystem_uuids():
+        return (
+            "ok",
+            "ファイルシステムの UUID を読めます — 同じ場所に差し替えた別の媒体を見分けます",
+        )
+    return (
+        "info",
+        "ファイルシステムの UUID を読めません (/dev/disk/by-uuid が無いか空) — 同じ場所に"
+        "大きさの近い別の媒体を差し替えても、DISK-FULL-01・DISK-INODE-01・FS-READONLY-01 は"
+        "同じディスクとして扱います",
     )
 
 
@@ -351,7 +371,7 @@ def run_doctor(
 ) -> list[DoctorCheck]:
     """Run all observability checks and return a list of :class:`DoctorCheck`.
 
-    Always returns exactly 10 items in a fixed order regardless of errors.
+    Always returns exactly 11 items in a fixed order regardless of errors.
     Each check is wrapped so a single failure cannot propagate.
 
     Parameters
@@ -374,6 +394,7 @@ def run_doctor(
         _check_smaps(proc_root),
         _check_journal(),
         _check_sensors(),
+        _check_disk_uuid(),
         _check_db_disk(config),
         _check_config_security(config_path),
         _check_budget(config),
