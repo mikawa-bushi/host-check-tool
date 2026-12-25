@@ -542,6 +542,9 @@ def test_time_bounds_and_self_cpu_stats(tmp_db):
     tmp_db.flush()
 
     assert tmp_db.time_bounds("sys_samples") == (10.0, 30.0)
+    assert tmp_db.time_bounds("sys_samples", 15.0, 30.0) == (20.0, 30.0)
+    assert tmp_db.time_bounds("sys_samples", 10.0, before=30.0) == (10.0, 20.0)
+    assert tmp_db.time_bounds("sys_samples", since=31.0) is None
     assert tmp_db.self_cpu_stats() == (pytest.approx(1.0), 2.0)
     assert tmp_db.self_cpu_stats(since=15.0, until=25.0) == (0.5, 0.5)
 

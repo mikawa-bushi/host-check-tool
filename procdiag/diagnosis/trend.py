@@ -18,7 +18,8 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from itertools import accumulate
+from itertools import accumulate, chain, compress
+from operator import itemgetter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -173,28 +174,41 @@ def fit_linear(
     ``slope_per_hour`` is in value-units per hour.  ``r2`` is the coefficient
     of determination: 0 = flat / random, 1 = perfect line.
     """
-    pts = [(t, v) for t, v in series if v is not None]
+    pts = sorted(((t, v) for t, v in series if v is not None), key=itemgetter(0))
     return fit_segments(
-        _split_at_holes(pts, holes),
+        _split_at_holes(([t for t, _ in pts], [v for _, v in pts]), holes),
         min_points=min_points,
         min_span_hours=min_span_hours,
     )
 
 
+# What ``Storage.proc_rollup_columns()`` returns: columns by (proc_id, pid).
+ProcessColumns = Mapping[tuple[int, Optional[int]], Mapping[str, Sequence[Any]]]
+# The timestamps of a series, ascending, and its values.
+Series = tuple[Sequence[float], Sequence[float]]
+
+
 def _split_at_holes(
-    points: list[tuple[float, float]], holes: Sequence[tuple[float, float]]
-) -> list[list[tuple[float, float]]]:
-    if not holes:
-        return [list(points)] if points else []
-    hole_starts = [start for start, _ in holes]
-    segments: dict[int, list[tuple[float, float]]] = {}
-    for t, v in points:
-        segments.setdefault(bisect_left(hole_starts, t), []).append((t, v))
-    return list(segments.values())
+    series: Series, holes: Sequence[tuple[float, float]]
+) -> list[Series]:
+    times, values = series
+    cuts = [0, *(bisect_right(times, start) for start, _ in holes), len(times)]
+    return [(times[a:b], values[a:b]) for a, b in zip(cuts, cuts[1:]) if a < b]
+
+
+def positive_steps(*stretches: Sequence[float]) -> list[float]:
+    """The times between neighbours in each of *stretches*, shortest first.
+
+    Each is ascending; two rows stamped alike have no time between them.
+    """
+    steps = sorted(
+        chain.from_iterable(map(operator.sub, ts[1:], ts) for ts in stretches)
+    )
+    return steps[bisect_right(steps, 0.0) :]
 
 
 def fit_segments(
-    segments: Sequence[Sequence[tuple[float, float]]],
+    segments: Sequence[Series],
     *,
     min_points: int,
     min_span_hours: float,
@@ -204,30 +218,35 @@ def fit_segments(
     See :func:`fit_linear`; a segment is a stretch between holes in the
     recording, or one process of a program that was restarted.
     """
-    segments = [seg for seg in segments if seg]
-    n = sum(len(seg) for seg in segments)
+    segments = [(ts, vs) for ts, vs in segments if ts]
+    n = sum(len(ts) for ts, _ in segments)
     if n < min_points:
         return None
 
-    times = [[t for t, _ in seg] for seg in segments]
-    span_hours = sum(max(ts) - min(ts) for ts in times) / 3600.0
-    steps = sorted(b - a for ts in times for a, b in zip(ts, ts[1:]) if b > a)
+    span_hours = sum(ts[-1] - ts[0] for ts, _ in segments) / 3600.0
+    steps = positive_steps(*(ts for ts, _ in segments))
     step = steps[len(steps) // 2] if steps else 60.0
     if not _series_covers(span_hours, min_span_hours, len(segments), step):
         return None
 
+    if span_hours > 0 and all(vs.count(vs[0]) == len(vs) for _, vs in segments):
+        # Most processes never open another file or thread.  The line through
+        # values that do not change needs no arithmetic.
+        return TrendFit(
+            slope_per_hour=0.0, r2=1.0, n=n, span_hours=span_hours, step_seconds=step
+        )
+
     # Hours from the earliest point, so the slope is already in value / hour,
     # and each point's distance from its own segment's mean.
-    ts_min = min(min(ts) for ts in times)
+    ts_min = min(ts[0] for ts, _ in segments)
     dxs: list[float] = []
     dys: list[float] = []
-    for ts, seg in zip(times, segments):
+    for ts, vs in segments:
         xs = [(t - ts_min) / 3600.0 for t in ts]
-        ys = [v for _, v in seg]
         mx = statistics.fmean(xs)
-        my = statistics.fmean(ys)
+        my = statistics.fmean(vs)
         dxs += [x - mx for x in xs]
-        dys += [y - my for y in ys]
+        dys += [v - my for v in vs]
 
     ss_xy = sum(map(operator.mul, dxs, dys))
     ss_xx = sum([dx**2 for dx in dxs])
@@ -270,13 +289,13 @@ _DEFAULT_STEP_SEC = 60.0
 class ProcInstance:
     """One running copy of a program, followed across its restarts.
 
-    ``runs`` are its processes in the order they ran, each ``(pid, points)``.
+    ``runs`` are its processes in the order they ran, each ``(pid, series)``.
     Two copies of a program that run side by side are two instances.  The pid
     is None for rows rolled up before procdiag kept processes apart.
     """
 
     proc_id: int
-    runs: list[tuple[Optional[int], list[tuple[float, float]]]]
+    runs: list[tuple[Optional[int], Series]]
 
     @property
     def pid(self) -> Optional[int]:
@@ -289,17 +308,17 @@ class ProcInstance:
 
     @property
     def last_value(self) -> float:
-        return self.runs[-1][1][-1][1]
+        return self.runs[-1][1][1][-1]
 
     @property
     def last_ts(self) -> float:
-        return self.runs[-1][1][-1][0]
+        return self.runs[-1][1][0][-1]
 
     @property
     def step(self) -> float:
         """The usual time between the rows of the process running last."""
-        points = self.runs[-1][1]
-        steps = sorted(b[0] - a[0] for a, b in zip(points, points[1:]))
+        times, _ = self.runs[-1][1]
+        steps = sorted(map(operator.sub, times[1:], times))
         return steps[len(steps) // 2] if steps else _DEFAULT_STEP_SEC
 
     def stopped_before(self, start: float, end: float) -> bool:
@@ -324,15 +343,15 @@ class ProcInstance:
     ) -> Optional[TrendFit]:
         """The trend of the instance, each process at its own level."""
         hole_starts = [start for start, _ in holes]
-        stretch = [bisect_left(hole_starts, points[0][0]) for _, points in self.runs]
+        stretch = [bisect_left(hole_starts, times[0]) for _, (times, _) in self.runs]
         restarted = {k for k, n in Counter(stretch).items() if n > 1}
         return fit_segments(
             [
                 segment
-                for k, (_, points) in zip(stretch, self.runs)
+                for k, (_, series) in zip(stretch, self.runs)
                 if k not in restarted
-                or points[-1][0] - points[0][0] >= _MIN_RUN_HOURS * 3600.0
-                for segment in _split_at_holes(points, holes)
+                or series[0][-1] - series[0][0] >= _MIN_RUN_HOURS * 3600.0
+                for segment in _split_at_holes(series, holes)
             ],
             min_points=min_points,
             min_span_hours=min_span_hours,
@@ -340,9 +359,12 @@ class ProcInstance:
 
 
 def proc_instances(
-    rows: Iterable[Mapping[str, Any]], column: str
+    processes: ProcessColumns,
+    column: str,
 ) -> list[ProcInstance]:
-    """Follow the processes of each program in ``proc_rollup_1m`` *rows*.
+    """Follow the processes of each program in *processes*.
+
+    *processes* is ``Storage.proc_rollup_columns()``.
 
     A process that starts once another process of the same program has stopped
     continues that one's instance (a restart), even if the old one's last row
@@ -356,31 +378,33 @@ def proc_instances(
     a process with a PID continues whatever the clocks say.  Rows whose
     *column* is NULL are skipped.
     """
-    runs: dict[tuple[int, Optional[int]], list[tuple[float, float]]] = {}
-    for row in rows:
-        v = row[column]
-        if v is not None:
-            runs.setdefault((row["proc_id"], row["pid"]), []).append(
-                (row["ts_min"], float(v))
-            )
+    runs: dict[tuple[int, Optional[int]], Series] = {}
+    for process, columns in processes.items():
+        times, values = columns["ts_min"], columns[column]
+        if None in values:
+            known = [v is not None for v in values]
+            times = list(compress(times, known))
+            values = list(compress(values, known))
+        if times:
+            runs[process] = (times, list(map(float, values)))
 
-    end = max((points[-1][0] for points in runs.values()), default=0.0)
+    end = max((times[-1] for times, _ in runs.values()), default=0.0)
     by_program: dict[int, list[ProcInstance]] = {}
-    for (proc_id, pid), points in sorted(
+    for (proc_id, pid), series in sorted(
         runs.items(),
         key=lambda kv: (kv[0][1] is not None, kv[1][0][0], kv[0][0], kv[0][1] or 0),
     ):
         instances = by_program.setdefault(proc_id, [])
-        stopped = [i for i in instances if i.stopped_before(points[0][0], end)]
+        stopped = [i for i in instances if i.stopped_before(series[0][0], end)]
         if stopped:
-            max(stopped, key=lambda i: i.last_ts).runs.append((pid, points))
+            max(stopped, key=lambda i: i.last_ts).runs.append((pid, series))
         else:
-            instances.append(ProcInstance(proc_id, [(pid, points)]))
+            instances.append(ProcInstance(proc_id, [(pid, series)]))
     return [i for instances in by_program.values() for i in instances]
 
 
 def proc_trend_observations(
-    rows: Iterable[Mapping[str, Any]],
+    processes: ProcessColumns,
     identities: Mapping[int, "ProcIdentity"],
     column: str,
     *,
@@ -390,10 +414,11 @@ def proc_trend_observations(
 ) -> list[Observation]:
     """One Observation per program instance whose *column* trend can be fitted.
 
-    *identities* is ``Storage.proc_identities()``.
+    *processes* is ``Storage.proc_rollup_columns()`` and *identities*
+    ``Storage.proc_identities()``.
     """
     observations = []
-    for instance in proc_instances(rows, column):
+    for instance in proc_instances(processes, column):
         fit = instance.fit(
             min_points=_FIT_MIN_POINTS, min_span_hours=min_span_hours, holes=holes
         )

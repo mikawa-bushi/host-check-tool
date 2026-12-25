@@ -46,6 +46,7 @@ from ..core import (
 )
 from ..core.util import humanize_bytes
 from .trend import (
+    ProcessColumns,
     ProcInstance,
     baseline_deviation,
     confidence_from_fit,
@@ -89,16 +90,16 @@ _PSS_PRECHECK_SLOPE_MB_H = 1.0
 _PSS_MAX_TARGETS = 5
 
 
-def select_pss_targets(proc_rollup_rows: Iterable[Mapping[str, Any]]) -> list[int]:
+def select_pss_targets(processes: ProcessColumns) -> list[int]:
     """Pick the proc_ids whose RSS grows fastest, as PSS scrutiny targets.
 
-    *proc_rollup_rows* are ``proc_rollup_1m`` rows covering the last
+    *processes* is ``Storage.proc_rollup_columns()`` over the last
     ``PSS_PRECHECK_WINDOW_HOURS``.  Each process of a program is fitted on its
     own (see :func:`~procdiag.diagnosis.trend.proc_instances`).  Returns at
     most ``_PSS_MAX_TARGETS`` proc_ids, steepest RSS slope first.
     """
     candidates: list[tuple[float, int]] = []  # (slope_mb_h, proc_id)
-    for instance in proc_instances(proc_rollup_rows, "rss_avg"):
+    for instance in proc_instances(processes, "rss_avg"):
         fit = instance.fit(
             min_points=_PSS_PRECHECK_MIN_POINTS,
             min_span_hours=_PSS_PRECHECK_MIN_SPAN_HOURS,
@@ -160,7 +161,7 @@ class MemLeakRule(MeasuredRule):
 
     def observe(self, store: "Storage", window: Window) -> list[Observation]:
         return proc_trend_observations(
-            store.rows("proc_rollup_1m", since=window.start_ts, until=window.end_ts),
+            store.proc_rollup_columns(window.start_ts, window.end_ts),
             store.proc_identities(),
             "rss_avg",
             min_span_hours=self.min_observation_hours,
@@ -272,13 +273,13 @@ class MemLeakRule(MeasuredRule):
             where="proc_id = ? AND pss IS NOT NULL",
             params=(proc_id,),
         )
-        by_pid: dict[int, list[tuple[float, float]]] = {}
+        by_pid: dict[int, tuple[list[float], list[float]]] = {}
         for row in rows:
             if not pids or row["pid"] in pids:
-                by_pid.setdefault(row["pid"] if pids else 0, []).append(
-                    (row["ts"], float(row["pss"]))
-                )
-        if sum(len(points) for points in by_pid.values()) < _PSS_MIN_POINTS:
+                times, values = by_pid.setdefault(row["pid"] if pids else 0, ([], []))
+                times.append(row["ts"])
+                values.append(float(row["pss"]))
+        if sum(len(times) for times, _ in by_pid.values()) < _PSS_MIN_POINTS:
             return confidence
         pss_fit = ProcInstance(proc_id, list(by_pid.items())).fit(
             min_points=_PSS_MIN_POINTS, min_span_hours=0.0, holes=window.holes
