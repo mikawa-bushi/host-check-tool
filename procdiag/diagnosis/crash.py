@@ -51,6 +51,7 @@ Design doc reference: procdiag_extension_proposal.md EXT-01 / OOM-KILL-01.
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 from typing import TYPE_CHECKING, Optional
 
@@ -175,7 +176,8 @@ class OomKillRule(Rule):
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run OOM-KILL-01 against the observation window."""
         proc_rows = store.conn.execute(
-            "SELECT proc_id, pid, MIN(ts) AS first_ts, MAX(ts) AS last_ts "
+            "SELECT proc_id, pid, MIN(ts) AS first_ts, MAX(ts) AS last_ts, "
+            "MAX(CASE WHEN rss > 0 THEN ts END) AS rss_ts "
             "FROM proc_samples "
             "WHERE ts >= ? AND ts <= ? "
             "GROUP BY proc_id, pid",
@@ -245,13 +247,14 @@ class OomKillRule(Rule):
 
             # --- Condition 3: process was a significant memory consumer ---
             # --- Condition 4: memory crisis correlated with disappearance ---
-            last_rss = self._last_rss(store, proc_id, pid, last_ts)
+            last_rss = self._last_rss(store, proc_row, window.start_ts)
             mem_total = self._estimate_mem_total(
                 self._nearest_sys_sample(last_ts, sys_rows, sys_ts_list)
             )
             crisis = (
                 self._find_crisis_indicator(
                     sys_rows,
+                    sys_ts_list,
                     last_ts - self.crisis_window_before_s,
                     last_ts + self.crisis_window_after_s,
                     mem_total,
@@ -356,14 +359,23 @@ class OomKillRule(Rule):
         )
 
     @staticmethod
-    def _last_rss(store: "Storage", proc_id: int, pid: int, last_ts: float) -> int:
+    def _last_rss(store: "Storage", proc_row, window_start: float) -> int:
         """RSS of the process's last sample that has one (0 when none does)."""
-        row = store.conn.execute(
-            "SELECT rss FROM proc_samples "
-            "WHERE proc_id = ? AND pid = ? AND ts <= ? AND rss > 0 "
-            "ORDER BY ts DESC LIMIT 1",
-            (proc_id, pid, last_ts),
-        ).fetchone()
+        if proc_row["rss_ts"] is not None:
+            row = store.conn.execute(
+                "SELECT rss FROM proc_samples WHERE ts = ? AND proc_id = ? AND pid = ?",
+                (proc_row["rss_ts"], proc_row["proc_id"], proc_row["pid"]),
+            ).fetchone()
+        else:
+            # Only a sample from before the window can have one.  Searching
+            # back from the process's last sample instead walks the whole table
+            # for a process whose RSS is always 0 (a kernel thread).
+            row = store.conn.execute(
+                "SELECT rss FROM proc_samples "
+                "WHERE proc_id = ? AND pid = ? AND ts < ? AND rss > 0 "
+                "ORDER BY ts DESC LIMIT 1",
+                (proc_row["proc_id"], proc_row["pid"], window_start),
+            ).fetchone()
         return int(row["rss"]) if row else 0
 
     # ------------------------------------------------------------------
@@ -408,6 +420,7 @@ class OomKillRule(Rule):
     def _find_crisis_indicator(
         self,
         sys_rows: list,
+        sys_ts_list: list[float],
         crisis_start: float,
         crisis_end: float,
         mem_total: int,
@@ -420,10 +433,11 @@ class OomKillRule(Rule):
         3. mem_available < 5% of mem_total
         """
         threshold_5pct = mem_total * self.mem_avail_fraction
-        for row in sys_rows:
+        first = bisect.bisect_left(sys_ts_list, crisis_start)
+        for row in itertools.islice(sys_rows, first, None):
             ts = row["ts"]
-            if ts < crisis_start or ts > crisis_end:
-                continue
+            if ts > crisis_end:
+                break
             # Criterion 1: PSI full stall.
             psi = row["psi_mem_full10"]
             if psi is not None and psi >= self.psi_mem_full_threshold:
