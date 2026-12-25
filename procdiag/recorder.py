@@ -24,7 +24,9 @@ Key design decisions (mirroring netdiag/Watcher):
 from __future__ import annotations
 
 import copy
+import fcntl
 import logging
+import os
 import platform
 import signal
 import socket
@@ -73,6 +75,46 @@ _WALK_STUCK_SLACK_SEC = 30.0
 # TimeoutStopSec systemd kills the recorder with its session open.  Everything
 # recorded is written before the wait, so only what is not finished is lost.
 _STOP_WAIT_MAX_SEC = service.TIMEOUT_STOP_SEC / 3
+
+# A change of the kernel's boot time that counts as the wall clock being set (it
+# has a resolution of 1 s, and small corrections do not matter to the sessions).
+_CLOCK_STEP_SEC = 5.0
+
+
+def _read_boot_time() -> float:
+    """The boot time by the wall clock as it is now, 0.0 when unreadable."""
+    import psutil
+
+    try:
+        return psutil.boot_time()
+    except Exception:
+        return 0.0
+
+
+class _AlreadyRecording(Exception):
+    """Another recorder writes to the same DB."""
+
+
+def _lock_recording(db_path: Path) -> Optional[int]:
+    """Hold ``<db>.lock`` for this recording; the fd to close at its end.
+
+    The kernel drops the lock with the process, also on ``kill -9``.  Not the DB
+    file itself: closing another fd of it would drop SQLite's own locks.  ``None``
+    when the folder or filesystem cannot lock: recording matters more.
+    """
+    try:
+        fd = os.open(f"{db_path}.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise _AlreadyRecording from None
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
 
 
 class Recorder:
@@ -259,11 +301,7 @@ class Recorder:
         """Record session-start metadata into the meta table."""
         import psutil
 
-        try:
-            boot_time = psutil.boot_time()
-        except Exception:
-            boot_time = 0.0
-        self._boot_time = boot_time
+        boot_time = self._boot_time = _read_boot_time()
 
         self._storage.write_meta(
             {
@@ -595,6 +633,19 @@ class Recorder:
             return False
         return True
 
+    def _follow_clock(self, session_id: int) -> None:
+        """Correct the session's start when the wall clock was set since.
+
+        The kernel's boot time moves with the wall clock and not with a suspend,
+        so its change is the step: a host whose clock is wrong at boot (an RTC
+        in local time or without a battery) gets its real start back.
+        """
+        boot_time = _read_boot_time()
+        step = boot_time - self._boot_time
+        if boot_time and self._boot_time and abs(step) >= _CLOCK_STEP_SEC:
+            self._storage.shift_session(session_id, step, boot_time)
+            self._boot_time = boot_time
+
     def _job_flush(self) -> None:
         """Flush buffer, run incremental rollup, and (hourly) retention.
 
@@ -608,6 +659,7 @@ class Recorder:
             if self._session_id is not None:
                 # Heartbeat: after a power cut this is when the host went down.
                 try:
+                    self._follow_clock(self._session_id)
                     self._storage.touch_session(self._session_id)
                 except Exception:
                     logger.exception("セッション生存記録の例外")
@@ -709,8 +761,8 @@ class Recorder:
     def run(self) -> int:
         """Run the record loop.
 
-        Returns 0 on normal exit, 1 when the DB cannot be written at start or
-        the rows buffered at stop could not be written.  Raises RuntimeError
+        Returns 0 on normal exit, 1 when another recorder writes to the DB, when
+        it cannot be written at start or when the rows buffered at stop could not be written.  Raises RuntimeError
         when called a second time: the first run ended its session and closed
         the DB it opened.
         """
@@ -720,8 +772,29 @@ class Recorder:
                 "もう一度記録するときは Recorder を作り直してください"
             )
         self._ran = True
+        try:
+            lock = _lock_recording(self._storage.path)
+        except _AlreadyRecording:
+            logger.error(
+                "この DB には別の procdiag が記録中のため、記録を始めません (%s)。"
+                "2 つで記録すると値が二重に数えられます。別の DB に記録するには --db を"
+                "指定してください",
+                self._storage.path,
+            )
+            if self._owns_storage:
+                self._storage.close()
+            return 1
+        try:
+            return self._run()
+        finally:
+            if lock is not None:
+                os.close(lock)
+
+    def _run(self) -> int:
         self._start_mono = self._clock()
-        self._last_retention_mono = self._start_mono
+        # Due at the first flush: recordings shorter than the interval (a PC used
+        # for an hour at a time) would otherwise never prune.
+        self._last_retention_mono = float("-inf")
 
         try:
             self._write_meta()
@@ -889,6 +962,7 @@ class Recorder:
         try:
             self._storage.record_event("stopped", "正常終了")
             if self._session_id is not None:
+                self._follow_clock(self._session_id)
                 self._storage.end_session(self._session_id)
         except sqlite3.Error as exc:
             logger.error("停止を記録 DB に書き込めません: %s", exc)

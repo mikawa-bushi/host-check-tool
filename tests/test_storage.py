@@ -549,12 +549,16 @@ def test_time_bounds_and_self_cpu_stats(tmp_db):
     assert tmp_db.self_cpu_stats(since=15.0, until=25.0) == (0.5, 0.5)
 
 
-def test_missing_io_ratio(tmp_db):
-    assert tmp_db.missing_io_ratio(0.0, 100.0) is None
-    readable = _proc_row(1.0, pid=1)[:-2] + (10, 20)
-    tmp_db.buffer("proc_samples", [readable, _proc_row(1.0, pid=2)])
+@pytest.mark.parametrize("until, expected", [(100.0, 0.5), (90_000.0, 4 / 6)])
+def test_missing_io_ratio(tmp_db, until, expected):
+    """The first row of a readable process does not count as unreadable in a short range."""
+    assert tmp_db.missing_io_ratio(0.0, until) is None
+    for ts in (1.0, 11.0, 21.0):
+        readable = _proc_row(ts, pid=1)[:-2] + ((None,) * 2 if ts == 1.0 else (10, 20))
+        tmp_db.buffer("proc_samples", [readable, _proc_row(ts, pid=2)])
+    tmp_db.buffer("proc_samples", [_proc_row(21.0, pid=3)] if until == 100.0 else [])
     tmp_db.flush()
-    assert tmp_db.missing_io_ratio(0.0, 100.0) == pytest.approx(0.5)
+    assert tmp_db.missing_io_ratio(0.0, until) == pytest.approx(expected)
 
 
 def test_recent_events_returns_newest_oldest_first(tmp_db):

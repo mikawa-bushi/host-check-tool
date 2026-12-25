@@ -458,6 +458,10 @@ def make_row(table: str, **values: Any) -> tuple:
     return tuple(values[c] for c in cols)
 
 
+# Up to this length ``missing_io_ratio`` goes process by process.
+_SHORT_RANGE_SEC = 3600.0
+
+
 # ---------------------------------------------------------------------------
 # Table groups — one place that knows which tables share which policy
 # ---------------------------------------------------------------------------
@@ -676,6 +680,7 @@ class Storage:
         # Registry updates for the next flush: statement -> {row id: values}.
         self._registry_updates: Dict[str, Dict[int, tuple]] = defaultdict(dict)
         self._lost: Optional[_Loss] = None
+        self._last_event_before_session = 0
 
         # Query result cache, enabled only for read-only sessions so multiple
         # rules over the same window share a single scan.  ``None`` disables it
@@ -1592,18 +1597,27 @@ class Storage:
         """Fraction of ``proc_samples`` rows whose I/O counters were unreadable.
 
         Non-root recording cannot read other users' ``io_counters``; the ratio
-        tells the report how much the I/O rules can be trusted.  ``None`` when
-        there are no process samples in the range (nothing was measured).
+        tells the report how much the I/O rules can be trusted.  The first row
+        of a process has no delta even when its counters can be read.  That
+        matters only in a short range, where the processes are looked at one by
+        one (in a long one it takes seconds).  ``None`` when nothing was measured:
+        no process samples, or in a short range none with a second row.
         """
+        source = (
+            "SELECT 1 AS n, io_read_delta IS NULL AS missing "
+            "FROM proc_samples WHERE ts >= ? AND ts <= ?"
+        )
+        if until - since <= _SHORT_RANGE_SEC:
+            source = (
+                "SELECT COUNT(*) AS n, COUNT(*) * (COUNT(io_read_delta) = 0) AS missing "
+                "FROM proc_samples WHERE ts >= ? AND ts <= ? "
+                "GROUP BY proc_id, pid HAVING COUNT(*) > 1"
+            )
         row = self.conn.execute(
-            "SELECT COUNT(*) AS total, "
-            "SUM(CASE WHEN io_read_delta IS NULL THEN 1 ELSE 0 END) AS missing "
-            "FROM proc_samples WHERE ts >= ? AND ts <= ?",
+            f"SELECT SUM(n) AS total, SUM(missing) AS missing FROM ({source})",
             (since, until),
         ).fetchone()
-        if not row or not row["total"]:
-            return None
-        return (row["missing"] or 0) / row["total"]
+        return row["missing"] / row["total"] if row["total"] else None
 
     def recent_events(self, limit: int) -> List[sqlite3.Row]:
         """Return the newest *limit* ``ops_events`` rows, oldest first.
@@ -1848,6 +1862,9 @@ class Storage:
         """Open a ``sessions`` row for this record run and return its id."""
         now = time.time()
         with self.conn:
+            self._last_event_before_session = self.conn.execute(
+                "SELECT COALESCE(MAX(rowid), 0) FROM ops_events"
+            ).fetchone()[0]
             cur = self.conn.execute(
                 "INSERT INTO sessions (started_ts, boot_time, hostname, "
                 "procdiag_version, last_alive_ts) VALUES (?, ?, ?, ?, ?)",
@@ -1867,6 +1884,25 @@ class Storage:
                 (time.time(), session_id),
             )
 
+    def shift_session(self, session_id: int, step: float, boot_time: float) -> None:
+        """Move the start of the running session by the *step* its clock was set by.
+
+        Sessions are told apart and matched with the samples by these times, so
+        a start read off a clock that was wrong at boot must follow it.
+        """
+        with self.conn:
+            self.conn.execute(
+                "UPDATE sessions SET started_ts=started_ts+?, boot_time=? "
+                "WHERE session_id=?",
+                (step, boot_time, session_id),
+            )
+            # What the session could not observe was noted when it opened.
+            self.conn.execute(
+                "UPDATE ops_events SET ts=ts+? WHERE kind='unobserved' AND rowid>?",
+                (step, self._last_event_before_session),
+            )
+            self.set_meta("boot_time", str(boot_time))
+
     def end_session(self, session_id: int) -> None:
         """Mark the session as stopped cleanly (SIGTERM/SIGINT/duration)."""
         now = time.time()
@@ -1881,7 +1917,7 @@ class Storage:
         if not self.has_table("sessions"):
             return []
         return self.conn.execute(
-            "SELECT * FROM sessions ORDER BY started_ts"
+            "SELECT * FROM sessions ORDER BY session_id"
         ).fetchall()
 
     def record_unobserved(self, capability: Capability, reason: str) -> int:
@@ -1946,7 +1982,7 @@ class Storage:
         return result
 
     def _session_starts(self) -> List[float]:
-        return [float(r["started_ts"]) for r in self.sessions()]
+        return sorted(float(r["started_ts"]) for r in self.sessions())
 
     def has_values(self, table: str, column: str, since: float, until: float) -> bool:
         """Whether *table* has a non-NULL *column* in ``[since, until]``."""
