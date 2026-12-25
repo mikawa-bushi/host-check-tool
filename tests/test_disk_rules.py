@@ -2711,3 +2711,43 @@ class TestTimeAMediumWasUnplugged:
         (f,) = _found(_run(store, "DISK-FULL-01"), "DISK-FULL-01")
 
         assert f.evidence["days_left"] == pytest.approx(56 / 24, rel=0.05)
+
+
+class TestTwoDisksThatLookAlike:
+    def test_disks_with_their_own_uuids_are_two_findings(self, tmp_path):
+        store, start = _recording(tmp_path, 2)
+        for mount, uuid in (("/mnt/a", "AAAA"), ("/mnt/b", "BBBB")):
+            _disk(
+                store,
+                _media(start, (0, 2, 1000, lambda h: 960, uuid), mountpoint=mount),
+            )
+
+        found = _found(_run(store, "DISK-FULL-01"), "DISK-FULL-01")
+
+        assert sorted(f.subject for f in found) == ["/mnt/a", "/mnt/b"]
+        assert all("同じファイルシステム" not in f.summary for f in found)
+
+
+class TestTheByteUsageBesideAnInodeFinding:
+    def test_it_is_the_usage_disk_full_reports(self, tmp_path):
+        store, start = _recording(tmp_path, 1)
+        _disk(
+            store,
+            _flat(
+                start,
+                60,
+                mountpoint="/",
+                total=100 * _GiB,
+                used=94 * _GiB,
+                avail=_GiB,
+                inodes_total=1000,
+                inodes_used=960,
+                read_only=0,
+            ),
+        )
+
+        diag = _run(store, "DISK-FULL-01", "DISK-INODE-01")
+
+        (full,) = _found(diag, "DISK-FULL-01")
+        (inodes,) = _found(diag, "DISK-INODE-01")
+        assert inodes.evidence["bytes_used_pct"] == full.evidence["used_pct"] == 98.9

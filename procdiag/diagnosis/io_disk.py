@@ -245,8 +245,9 @@ class _Filesystem(NamedTuple):
 
 
 # Bind mounts and the like show one filesystem under several mount points; two
-# are the same when every sample is at the same time with the same size and a
-# usage and free space that differ by no more than a write between two reads.
+# are the same when every sample is at the same time with the same size, no other
+# UUID, and a usage and free space that differ by no more than a write between two
+# reads.
 # The free space is part of it: two filesystems of one size and usage with other
 # reserved space are not one, and the fuller one must not hide behind the other.
 _SAME_FILESYSTEM_USED_BYTES = 16 * MiB
@@ -264,6 +265,7 @@ def _same_filesystem(a: list, b: list) -> bool:
         x["ts"] == y["ts"]
         and x["total"] == y["total"]
         and x["inodes_total"] == y["inodes_total"]
+        and not _other_uuid(_column(x, "fs_uuid"), _column(y, "fs_uuid"))
         and _written_between(x["used"], y["used"])
         and _written_between(_column(x, "avail"), _column(y, "avail"))
         for x, y in zip(a, b)
@@ -1009,7 +1011,8 @@ class DiskInodeRule(Rule):
             critical = used_pct >= self.critical_pct or (
                 days_left is not None and days_left <= self.critical_days
             )
-            bytes_pct = last["used"] / last["total"] * 100.0 if last["total"] else None
+            capacity = usable_bytes(last) if _has_bytes(last) else 0
+            bytes_pct = last["used"] / capacity * 100.0 if capacity > 0 else None
             shown_pct = _shown_pct(used_pct, self.warning_pct, self.critical_pct)
             evidence = {
                 "mountpoint": mountpoint,
