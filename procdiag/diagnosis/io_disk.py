@@ -122,6 +122,7 @@ class DiskFullRule(Rule):
                 "also_mounted_at": also_at,
                 "days_left": forecast.days_left if forecast else None,
                 "daily_growth_bytes": forecast.per_day if forecast else None,
+                "recent_hours": forecast.recent_hours if forecast else None,
                 "used_pct": shown_pct,
                 "used_bytes": used,
                 "avail_bytes": free,
@@ -141,7 +142,7 @@ class DiskFullRule(Rule):
             if forecast is not None:
                 parts.append(
                     f"残り {forecast.days_left:.1f}日で満杯"
-                    f" ({forecast.per_day / GiB:.2f} GB/日の増加)"
+                    f" ({forecast.per_day / GiB:.2f} GB/日の増加{_recent(forecast)})"
                 )
 
             findings.append(
@@ -156,7 +157,9 @@ class DiskFullRule(Rule):
                     confidence=(
                         Confidence.HIGH
                         if by_level
-                        else confidence_from_span(hours, len(mrows))
+                        else confidence_from_span(
+                            forecast.recent_hours or hours, len(mrows)
+                        )
                     ),
                 )
             )
@@ -173,6 +176,12 @@ class DiskFullRule(Rule):
         mounts = _current_filesystems(store, window, _has_bytes)
         stepped = _one_step_mounts(self, mounts, window, "used", usable_bytes)
         return _one_step_notes(self.rule_id, "使用量", stepped)
+
+
+def _recent(forecast: Forecast) -> str:
+    """The mention that a forecast rests on the last hours alone."""
+    hours = forecast.recent_hours
+    return f"、直近 {hours:g} 時間の傾き" if hours else ""
 
 
 def _shown_pct(value: float, *levels: float) -> float:
@@ -331,7 +340,7 @@ def _forecast(
     if _column(rows[-1], "read_only") or not covers(hours, min_hours):
         return None, hours
     series = [(r["ts"], float(r[column])) for r in rows]
-    return forecast_full(series, capacity, min_points=3), hours
+    return forecast_full(series, capacity, min_points=3, min_hours=min_hours), hours
 
 
 # A step between two rows of a mount over this many times the usual step around
@@ -1026,11 +1035,16 @@ class DiskInodeRule(Rule):
                     else None
                 ),
                 "days_left": days_left,
+                "recent_hours": forecast.recent_hours if forecast else None,
                 "warning_pct": self.warning_pct,
             }
             summary = (
                 f"{mountpoint}: inode 使用率 {shown_pct:.1f}%"
-                + (f" (約 {days_left:.1f}日で枯渇)" if days_left is not None else "")
+                + (
+                    f" (約 {days_left:.1f}日で枯渇{_recent(forecast)})"
+                    if forecast is not None
+                    else ""
+                )
                 + _also(also_at)
             )
             findings.append(

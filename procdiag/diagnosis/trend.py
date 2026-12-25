@@ -687,12 +687,14 @@ class Forecast:
     two always agree: ``days_left * per_day`` is what was left.  ``one_step``
     says most of the growth happened within a short time and the value has not
     risen since, so the line through it says how fast the one step was, not how
-    fast the value grows.
+    fast the value grows.  ``recent_hours`` is set when the fit is that of the
+    last hours alone, because the growth began or sped up in them.
     """
 
     days_left: float
     per_day: float
     one_step: bool = False
+    recent_hours: Optional[float] = None
 
 
 # A growth is one step when this share of it falls in a window of this share of
@@ -759,11 +761,59 @@ def _is_one_step(points: Sequence[tuple[float, float]]) -> bool:
     )
 
 
+# The last hours are a growth of their own when a line explains them this well
+# and they rose by this many times the most the value ever rose in as long
+# before.  A nightly job, a log between two rotations and a PC used by day rise
+# as fast every day, so the line through all the days is the right one for them.
+_RECENT_MIN_R2 = 0.9
+_RECENT_RISE_FACTOR = 2.0
+_RECENT_MIN_HOURS = 6.0
+
+
+def _recent_forecast(
+    points: Sequence[tuple[float, float]], capacity: float, shortest_hours: float
+) -> Optional[Forecast]:
+    """The soonest forecast from the last hours of *points*, if they stand out.
+
+    Tries the last *shortest_hours*, then twice as long and so on up to half of
+    the series, so that growth of any age fills at least most of one stretch.
+    A stretch with a hole of a sixth of its length is left out: what was
+    written in a hole is not growth anybody saw.
+    """
+    times = [t for t, _ in points]
+    best: Optional[Forecast] = None
+    width = shortest_hours * 3600.0
+    while 2 * width <= times[-1] - times[0]:
+        first = bisect_left(times, times[-1] - width)
+        hole = max(b - a for a, b in zip(times[first - 1 :], times[first:]))
+        recent, before = points[first:], points[:first]
+        fit = fit_linear(recent, min_span_hours=0.0)
+        if (
+            hole <= width * _ONE_STEP_WINDOW
+            and fit is not None
+            and fit.slope_per_hour > 0.0
+            and fit.r2 >= _RECENT_MIN_R2
+        ):
+            forecast = _line_forecast(fit, recent[-1][1], capacity)
+            if best is None or forecast.days_left < best.days_left:
+                rise = recent[-1][1] - recent[0][1]
+                if rise >= _RECENT_RISE_FACTOR * _biggest_rise(before, width)[0]:
+                    best = replace(forecast, recent_hours=width / 3600.0)
+        width *= 2
+    return best
+
+
+def _line_forecast(fit: TrendFit, current: float, capacity: float) -> Forecast:
+    per_day = fit.slope_per_hour * 24.0
+    return Forecast(days_left=max(0.0, capacity - current) / per_day, per_day=per_day)
+
+
 def forecast_full(
     series: list[tuple[float, float]],
     capacity: float,
     *,
     min_points: int = 12,
+    min_hours: float = 0.0,
 ) -> Optional[Forecast]:
     """Extrapolate a *used* series to predict when it hits *capacity*.
 
@@ -774,6 +824,11 @@ def forecast_full(
     Per design doc §6.2 DISK-FULL-01: if 7 days of data are available, the
     most-recent 7-day window is preferred for the slope calculation (to avoid
     a brief historical spike distorting the forecast).
+
+    That line says little about a disk that began to fill yesterday, so the last
+    hours are looked at on their own too (see :func:`_recent_forecast`) and win
+    when they give fewer days.  *min_hours* is the least a caller lets a forecast
+    rest on; the last hours are never fewer than ``_RECENT_MIN_HOURS``.
     """
     pts = sorted((t, v) for t, v in series if v is not None)
     if len(pts) < min_points:
@@ -786,17 +841,16 @@ def forecast_full(
     # Prefer 7-day window if it has enough points; fall back to full series.
     work_pts = recent_pts if len(recent_pts) >= min_points else pts
 
+    recent = _recent_forecast(pts, capacity, max(min_hours, _RECENT_MIN_HOURS))
     fit = fit_linear(work_pts, min_points=min_points, min_span_hours=0.0)
     if fit is None or fit.slope_per_hour <= 0.0:
-        return None
+        return recent
 
-    per_day = fit.slope_per_hour * 24.0
-    remaining = max(0.0, capacity - work_pts[-1][1])
-    return Forecast(
-        days_left=remaining / per_day,
-        per_day=per_day,
-        one_step=_is_one_step(work_pts),
-    )
+    whole = _line_forecast(fit, work_pts[-1][1], capacity)
+    whole.one_step = _is_one_step(work_pts)
+    if recent and (whole.one_step or recent.days_left < whole.days_left):
+        return recent
+    return whole
 
 
 def extrapolate_full(

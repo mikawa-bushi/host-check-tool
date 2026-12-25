@@ -2396,7 +2396,7 @@ class TestGrowthThatGoesOnIsNotOneStep:
 
         (f,) = _found(diag, "DISK-FULL-01")
         assert f.severity is Severity.CRITICAL
-        assert f.evidence["days_left"] == pytest.approx(3.4, abs=0.3)
+        assert f.evidence["days_left"] == pytest.approx(60 / 240, abs=0.1)
 
     def test_growth_that_goes_on_after_a_large_step_is_a_trend(self, tmp_path):
         diag = self._used(
@@ -2532,6 +2532,97 @@ class TestRowsWithoutUsedBytes:
         (f,) = _found(diag, "DISK-FULL-01")
         assert f.severity is Severity.CRITICAL
         assert f.evidence["used_pct"] == 96.0
+
+
+class TestGrowthThatBeganRecently:
+    """A week of a 200 GiB disk that is told by its last hours, not by the week."""
+
+    @staticmethod
+    def _week(tmp_path, used_gib, *, hours=168, overrides=None, cut=None):
+        store, start = _recording(tmp_path, hours)
+        _disk(
+            store,
+            [
+                {
+                    "ts": start + m * 60,
+                    "mountpoint": "/",
+                    "total": 200 * _GiB,
+                    "used": int(used_gib(m / 60) * _GiB),
+                    "inodes_total": 200_000,
+                    "inodes_used": int(used_gib(m / 60) * 1000),
+                    "read_only": 0,
+                }
+                for m in range(0, hours * 60 + 1, 5)
+                if cut is None or not cut(m / 60)
+            ],
+        )
+        return _run(store, "DISK-FULL-01", "DISK-INODE-01", overrides=overrides)
+
+    @pytest.mark.parametrize("since", [6, 9, 15, 24, 40, 72])
+    def test_the_days_left_are_those_of_the_growth_now(self, tmp_path, since):
+        diag = self._week(
+            tmp_path, lambda h: 100 + 60 * max(0.0, h - (168 - since)) / since
+        )
+
+        true_days = 40 / 60 * since / 24
+        for rule_id in ("DISK-FULL-01", "DISK-INODE-01"):
+            (f,) = _found(diag, rule_id)
+            assert f.severity is Severity.CRITICAL
+            assert f.evidence["days_left"] == pytest.approx(true_days, rel=0.35)
+            assert f"直近 {f.evidence['recent_hours']:g} 時間" in f.summary
+            assert f"直近 {f.evidence['recent_hours']:g} 時間" in f.proposal
+
+    def test_a_disk_cleaned_up_before_the_growth_began_is_forecast_too(self, tmp_path):
+        diag = self._week(
+            tmp_path,
+            lambda h: 150 - (50 if h >= 72 else 0) + 5 * max(0.0, h - 156),
+        )
+
+        (f,) = _found(diag, "DISK-FULL-01")
+        assert f.evidence["days_left"] == pytest.approx(40 / 120, rel=0.1)
+
+    def test_a_job_that_adds_as_much_every_night_is_judged_by_all_the_days(
+        self, tmp_path
+    ):
+        """3 GiB from 0:00 to 8:00 each day, looked at when tonight's has ended."""
+        diag = self._week(
+            tmp_path,
+            lambda h: 100 + 3 * (h // 24 + min(1.0, h % 24 / 8)),
+            hours=176,
+        )
+
+        (f,) = _found(diag, "DISK-FULL-01")
+        assert f.evidence["days_left"] == pytest.approx(76 / 3, rel=0.1)
+        assert f.evidence["recent_hours"] is None
+        assert "直近" not in f.summary
+
+    def test_a_log_rotated_every_day_is_not_a_disk_that_fills(self, tmp_path):
+        diag = self._week(tmp_path, lambda h: 100 + 40 * (h % 24) / 24, hours=167)
+
+        assert diag.findings == []
+
+    def test_what_was_written_while_nothing_was_recorded_is_not_growth_now(
+        self, tmp_path
+    ):
+        diag = self._week(
+            tmp_path,
+            lambda h: 100 + (20 if h >= 165 else 0),
+            cut=lambda h: 162.5 < h < 167.5,
+        )
+
+        assert diag.findings == []
+
+    def test_a_longer_min_trend_hours_leaves_the_last_hours_out(self, tmp_path):
+        diag = self._week(
+            tmp_path,
+            lambda h: 100 + 5 * max(0.0, h - 156),
+            overrides={"DISK-FULL-01": {"min_trend_hours": 48}},
+        )
+
+        (full,) = _found(diag, "DISK-FULL-01")
+        (inodes,) = _found(diag, "DISK-INODE-01")
+        assert "直近" not in full.summary
+        assert "直近 12 時間" in inodes.summary
 
 
 class TestReadOnlyMountsCannotFillUp:
