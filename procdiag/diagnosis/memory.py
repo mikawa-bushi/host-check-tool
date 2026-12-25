@@ -56,6 +56,7 @@ from .trend import (
     proc_details,
     proc_instances,
     proc_label,
+    reboots,
     split_runs,
 )
 
@@ -264,7 +265,9 @@ class MemLeakRule(ProcessTrendRule, MeasuredRule):
         if sum(len(times) for times, _ in by_pid.values()) < _PSS_MIN_POINTS:
             return confidence
         pss_fit = ProcInstance(proc_id, list(by_pid.items())).fit(
-            min_points=_PSS_MIN_POINTS, min_span_hours=0.0, holes=window.holes
+            min_points=_PSS_MIN_POINTS,
+            min_span_hours=0.0,
+            holes=sorted([*window.holes, *reboots(store)]),
         )
         if pss_fit is None:
             return confidence
