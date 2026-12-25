@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 COMPARE_FORMAT = "procdiag-compare/1"
 MATERIAL_CHANGE = 0.2
 _MINUTE_IN_HOURS = 1 / 60
+# The recorder deletes expired raw rows once an hour, so two recordings with one
+# ``retention.raw`` keep raw hours that differ by up to that.
+_RAW_PURGE_HOURS = 1.0
 
 _SEVERITY_RANK = {Severity.INFO: 0, Severity.WARNING: 1, Severity.CRITICAL: 2}
 
@@ -359,12 +362,23 @@ class SideName(str, Enum):
 @dataclass(frozen=True)
 class Evaluated:
     window: Window
-    raw_hours: float
+    # First and last raw sample in the window; None when it holds none.
+    raw: Optional[tuple[float, float]]
     diagnosis: Diagnosis
+    # rule ID -> ``Rule.judged_subjects`` (None for a rule about the host).
+    judged: Mapping[str, Optional[set[str]]] = field(default_factory=dict)
+
+    @property
+    def raw_hours(self) -> float:
+        return self.window.observed_hours_between(*self.raw) if self.raw else 0.0
+
+
+def raw_bounds_in(store: Storage, window: Window) -> Optional[tuple[float, float]]:
+    return store.time_bounds("sys_samples", window.start_ts, window.end_ts)
 
 
 def raw_hours_in(store: Storage, window: Window) -> float:
-    raw = store.time_bounds("sys_samples", window.start_ts, window.end_ts)
+    raw = raw_bounds_in(store, window)
     return window.observed_hours_between(*raw) if raw else 0.0
 
 
@@ -622,23 +636,60 @@ def _span_hours(side: Side) -> float:
     return side.result.window.observed_hours if side.result else 0.0
 
 
+def _reads_raw_only(rule_id: str) -> bool:
+    cls = get_rule(rule_id)
+    tables = {name.partition(".")[0] for name in cls.requires_rows} if cls else set()
+    return bool(tables) and tables <= set(RAW_TABLES)
+
+
+def _raw_expired(side: Side, rule_id: str) -> bool:
+    """Whether *rule_id* saw less than the whole of *side* for lack of raw rows."""
+    res = side.result
+    return (
+        res is not None
+        and _reads_raw_only(rule_id)
+        and res.raw_hours < res.window.observed_hours - _MINUTE_IN_HOURS
+    )
+
+
 def _blind(side: Side, rule_id: str) -> list[Unobserved]:
     """The parts of *side* in which the recording could not feed *rule_id*."""
     cls = get_rule(rule_id)
     if side.result is None or cls is None:
         return []
-    return [
+    periods = [
         p
         for p in side.result.diagnosis.unobserved
         if p.capability in cls.requires_observed
     ]
+    if _raw_expired(side, rule_id) and side.result.raw:
+        kept = Window(*side.result.raw)
+        return [part for p in periods if (part := p.within(kept))]
+    return periods
 
 
 def _observed_hours(side: Side, rule_id: str) -> float:
+    """The hours of *side* in which *rule_id* could have seen its problem."""
     if side.result is None:
         return 0.0
-    blind = unobserved_hours(_blind(side, rule_id), side.result.window)
-    return _span_hours(side) - blind
+    hours = side.result.raw_hours if _raw_expired(side, rule_id) else _span_hours(side)
+    return hours - unobserved_hours(_blind(side, rule_id), side.result.window)
+
+
+def _not_judged(side: Side, other: Side, rule_id: str, subject: str) -> list[str]:
+    """What *other*'s findings for *subject* are about and *side* did not judge."""
+    if side.result is None:
+        return []
+    judged = side.result.judged.get(rule_id)
+    if judged is None:
+        # The notes of such a rule do not say which subject they leave open.
+        return [subject] if rule_id in side.result.diagnosis.unjudged_parts else []
+    about = {
+        f.evidence.get("path", f.subject)
+        for f in _side_findings(other)
+        if f.rule_id == rule_id and f.subject == subject
+    }
+    return sorted(about - judged)
 
 
 _NOT_SAID = {
@@ -659,11 +710,20 @@ def _plain_state(
     if hits:
         worst = max(hits, key=lambda f: _SEVERITY_RANK[f.severity])
         return Detected(worst.severity, len(hits), None, worst)
+    unjudged = _not_judged(side, other, rule_id, subject)
+    if unjudged:
+        return Unknown(
+            Why.SUBJECT_NOT_OBSERVED,
+            f"{side.name.label}の期間では {'、'.join(unjudged)} を判定できていません"
+            " (外したディスク、記録の対象から外したフォルダ、読めない・走査が終わらない"
+            f"フォルダなど)。検出が無くても{_NOT_SAID[side.name]}",
+        )
     # A problem that comes a few times a day can miss a shorter period by
     # chance, so no finding there says nothing against the other period's;
     # neither does a part the recording could not observe.
     mine, theirs = _observed_hours(side, rule_id), _observed_hours(other, rule_id)
-    if covers(mine, theirs):
+    expired = _raw_expired(side, rule_id)
+    if covers(mine + (_RAW_PURGE_HOURS if expired else 0.0), theirs):
         waiting = _waiting_part(side, rule_id, subject)
         if waiting is None:
             return Clear(None)
@@ -681,6 +741,16 @@ def _plain_state(
             f"{side.name.label}の期間のうち {labels} を観測できたのは {mine:.1f} 時間で、"
             f"{other.name.label}の {theirs:.1f} 時間より短いため、検出が無くても"
             + _NOT_SAID[side.name],
+        )
+    if expired:
+        way = "retention.raw を延ばして記録する"
+        if not at_split:
+            way = f"--before / --after で両方の期間の長さをそろえるか、{way}"
+        return Unknown(
+            Why.NOT_RECORDED,
+            f"このルールは生データで判定します。{side.name.label}の期間で生データが"
+            f"残っているのは {mine:.1f} 時間で、{other.name.label}の {theirs:.1f} 時間より"
+            f"短いため、検出が無くても{_NOT_SAID[side.name]} ({way}と比べられます)",
         )
     if side.name is SideName.AFTER:
         wait = f"あと {max(theirs - mine, 0.1):.1f} 時間記録"
@@ -835,7 +905,14 @@ def _evaluate_side(
         if bounds is not None:
             diag = engine.run(store, only=only, skip=skip, window=Window(*bounds))
             window = diag.window or Window(*bounds)
-            result = Evaluated(window, raw_hours_in(store, window), diag)
+            judged = {
+                rule_id: configure_rule(cls, engine.config)[0].judged_subjects(
+                    store, window
+                )
+                for rule_id in diag.evaluated_rules
+                if (cls := get_rule(rule_id))
+            }
+            result = Evaluated(window, raw_bounds_in(store, window), diag, judged)
     return Side(
         name=name,
         db=store.path,

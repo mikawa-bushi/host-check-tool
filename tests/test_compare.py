@@ -96,6 +96,7 @@ def _diag(*, measurements=None, findings=None, folded=None, **kw):
 
 
 def _side(name, diag, *, db="one.db", raw_hours=168.0, **meta):
+    raw = (_W.end_ts - raw_hours * 3600.0, _W.end_ts)
     return Side(
         name=name,
         db=Path(db),
@@ -103,7 +104,7 @@ def _side(name, diag, *, db="one.db", raw_hours=168.0, **meta):
         schema_version=meta.get("schema_version", "4"),
         recording_config=meta.get("recording_config", "{}"),
         requested=Period(None, None),
-        result=None if diag is None else Evaluated(_W, raw_hours, diag),
+        result=None if diag is None else Evaluated(_W, raw, diag),
     )
 
 
@@ -522,7 +523,7 @@ def _timed(name, diag, hours):
         schema_version="4",
         recording_config="{}",
         requested=Period(None, None),
-        result=Evaluated(Window(0.0, hours * 3600.0), hours, diag),
+        result=Evaluated(Window(0.0, hours * 3600.0), (0.0, hours * 3600.0), diag),
     )
 
 
