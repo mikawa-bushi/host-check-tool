@@ -438,15 +438,16 @@ def script_label(cmdline: Optional[str]) -> Optional[str]:
     Only an argument that is a path (with a ``/``) to a file with a script
     extension counts, never one with ``=``, ``:`` or ``@`` in it, and only a
     file name without digits: *cmdline* is the first process's, and another
-    process of the program may differ from it in digits.
+    process of the program may differ from it in digits.  A file that a module
+    or another program gets as its argument is no script.
     """
     if not cmdline:
         return None
     args = cmdline.split()
     if len(cmdline) >= CMDLINE_SAMPLE_CHARS:
         args = args[:-1]  # possibly cut short
-    for arg in args:
-        if arg in ("-m", "-c"):  # python -m module: no script, only its arguments
+    for before, arg in zip(["", *args], args):
+        if arg == "-m":  # python -m module
             return None
         name = arg.rsplit("/", 1)[-1]
         if (
@@ -456,6 +457,9 @@ def script_label(cmdline: Optional[str]) -> Optional[str]:
             and not any(c.isdigit() for c in name)
         ):
             return name
+        is_program = "/" in arg or name.endswith(_SCRIPT_SUFFIXES)
+        if is_program and before and not before.startswith("-"):
+            return None  # what follows are its arguments
     return None
 
 
