@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -707,6 +708,17 @@ def _waiting_rules(side: Side) -> list[str]:
     return [r.rule_id for r in side.result.diagnosis.skipped_rules if r.part is None]
 
 
+def _settings(recording_config: str) -> Any:
+    """What the config says about the recording; where the DB lies does not count."""
+    try:
+        config = json.loads(recording_config)
+    except ValueError:
+        return recording_config
+    if isinstance(config, dict):
+        config.pop("db_path", None)
+    return config
+
+
 def _note_list(before: Side, after: Side, *, has_rows: bool) -> list[Note]:
     notes = [
         Note(kind, detail={"before": b, "after": a})
@@ -717,7 +729,7 @@ def _note_list(before: Side, after: Side, *, has_rows: bool) -> list[Note]:
         if b is not None and a is not None and b != a
     ]
     configs = (before.recording_config, after.recording_config)
-    if None not in configs and configs[0] != configs[1]:
+    if None not in configs and _settings(configs[0]) != _settings(configs[1]):
         notes.append(Note(NoteKind.RECORDING_CONFIG_DIFFERS))
     # With a row, the comparison says what happened to that problem.  With
     # none, "nothing found" holds for the rules that ran, and a rule neither

@@ -262,7 +262,7 @@ def _same_filesystem(a: list, b: list) -> bool:
     return len(a) == len(b) and all(
         x["ts"] == y["ts"]
         and x["total"] == y["total"]
-        and x["inodes_total"] == y["inodes_total"]
+        and _column(x, "inodes_total") == _column(y, "inodes_total")
         and _written_between(x["used"], y["used"])
         and _written_between(_column(x, "avail"), _column(y, "avail"))
         for x, y in zip(a, b)
