@@ -212,7 +212,7 @@ def _db_place(config: ProcdiagConfig) -> _Outcome:
             "degraded",
             f"{db_path} はディレクトリです — DB ファイルのパスを指定してください",
         )
-    disk = unmounted_disk(db_path)
+    disk = unmounted_disk(config.db_path)
     if disk is not None:
         return (
             "degraded",

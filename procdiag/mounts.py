@@ -16,8 +16,8 @@ def _mount_points(path: str, column: int) -> Optional[set[str]]:
     """The absolute paths in *column* of the table at *path*, or None if unreadable.
 
     Both tables write a space in a path as ``\\040`` (fstab(5), proc(5)).  The
-    paths are compared as text and never looked up: a look-up of the mount
-    point of a network or FUSE file system whose server stops answering blocks.
+    paths are read as text and not looked up here: a look-up of the mount point
+    of a network or FUSE file system whose server stops answering blocks.
     """
     try:
         with open(path, encoding="utf-8", errors="surrogateescape") as fh:
@@ -36,17 +36,19 @@ def _mount_points(path: str, column: int) -> Optional[set[str]]:
 
 
 def unmounted_disk(db_path: Union[str, os.PathLike]) -> Optional[str]:
-    """The ``/etc/fstab`` mount point above *db_path* that is not mounted, if any.
+    """The mount point above *db_path* that is not mounted, as fstab writes it.
 
     Until a disk attached late (a USB stick, an SD card with ``nofail``) is
     mounted, its mount point is a plain folder on the system disk.  A recorder
     that may write there (root, or a mount point the user owns) would fill the
-    system disk with a DB that the mount then hides.  None when nothing is
-    listed above *db_path*, or when the tables cannot be read.
+    system disk with a DB that the mount then hides.  None when no
+    ``/etc/fstab`` line above *db_path* is unmounted, or when the tables cannot
+    be read.
 
     Symlinks are resolved only on *db_path* and on fstab lines that lie on
     *db_path* as written (``/mnt/usb`` with ``/mnt -> var/mnt`` on ostree), so
-    nothing is looked up that opening the DB would not touch.  An fstab line
+    nothing is looked up that opening the DB would not touch (short of a ``..``
+    after a symlink, which is folded as text here).  An fstab line
     written through a symlink while *db_path* is written otherwise is not
     recognised, and recording goes on as before.
     """
@@ -54,16 +56,17 @@ def unmounted_disk(db_path: Union[str, os.PathLike]) -> Optional[str]:
     mounted = _mount_points(MOUNTINFO, 4)
     if not listed or not mounted:
         return None
-    written = os.path.abspath(db_path)
-    listed |= {
-        os.path.realpath(point)
-        for point in listed
-        if written.startswith(point.rstrip("/") + "/")
-    }
+    # The shell keeps the symlinks of ``cd /mnt/usb`` in $PWD; getcwd resolves them.
+    # A stale $PWD only adds an fstab line that *db_path* does not lie under.
+    written = os.path.abspath(os.path.join(os.environ.get("PWD", ""), db_path))
+    in_fstab = {point: point for point in listed}
+    for point in listed:
+        if written.startswith(point.rstrip("/") + "/"):
+            in_fstab.setdefault(os.path.realpath(point), point)
     folder = os.path.dirname(os.path.realpath(db_path))
     while True:
-        if folder in listed and folder not in mounted:
-            return folder
+        if folder in in_fstab and folder not in mounted:
+            return in_fstab[folder]
         parent = os.path.dirname(folder)
         if parent == folder:
             return None
