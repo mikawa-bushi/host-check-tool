@@ -735,7 +735,38 @@ class Recorder:
                 self._storage.close()
             return 1
 
-        # Open this run's session row (UNCLEAN-SHUTDOWN-01 compares sessions).
+        self._open_session()
+        self._setup_samplers()
+        self._keep_unobserved()
+        if self._trigger is None:
+            self._trigger = self._build_trigger()
+        if self._on_start is not None:
+            self._on_start()
+
+        # Attach selfmeter to context.
+        if self._selfmeter is not None:
+            self._ctx.selfmeter = self._selfmeter
+
+        sched = self._schedule()
+        # Register signal handlers (main thread only).
+        previous_handlers = self._register_signals()
+
+        # Run the scheduler loop (blocks until _stop is set).
+        try:
+            sched.run(self._stop)
+        except Exception:
+            logger.exception("スケジューラループ例外")
+
+        saved = self._shut_down()
+
+        # A caller that keeps running (procdiag quick diagnoses next) must get
+        # Ctrl-C back as KeyboardInterrupt instead of a no-op stop request.
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+        return 0 if saved else 1
+
+    def _open_session(self) -> None:
+        """Open this run's session row (UNCLEAN-SHUTDOWN-01 compares sessions)."""
         try:
             self._session_id = self._storage.start_session(
                 boot_time=self._boot_time,
@@ -751,7 +782,7 @@ class Recorder:
             except sqlite3.Error as exc:
                 logger.error("設定の調整を記録 DB に書き込めません: %s", exc)
 
-        # Setup all samplers.
+    def _setup_samplers(self) -> None:
         for name, sampler in self._samplers.items():
             try:
                 sampler.setup(self._ctx)
@@ -764,17 +795,9 @@ class Recorder:
                         f"{name}: セットアップに失敗したため{capability.label}を"
                         f"観測できていません ({exc})",
                     )
-        self._keep_unobserved()
-        if self._trigger is None:
-            self._trigger = self._build_trigger()
-        if self._on_start is not None:
-            self._on_start()
 
-        # Attach selfmeter to context.
-        if self._selfmeter is not None:
-            self._ctx.selfmeter = self._selfmeter
-
-        # Build the scheduler.
+    def _schedule(self) -> TierScheduler:
+        """The jobs of this recording, in the order a tick runs them."""
         sched = TierScheduler(
             clock=self._clock,
             sleep=self._sleep,
@@ -818,9 +841,6 @@ class Recorder:
         if sc.pss_precheck_interval > 0:
             sched.add("pss_precheck", sc.pss_precheck_interval, self._job_pss_precheck)
 
-        # Register signal handlers (main thread only).
-        previous_handlers = self._register_signals()
-
         # Duration-based stop: add a lightweight polling job to the scheduler
         # that checks the monotonic clock and sets _stop when the duration
         # has elapsed.  Using the scheduler avoids a second thread that would
@@ -835,18 +855,17 @@ class Recorder:
             # Every second at most, so a long system_interval does not stretch
             # the duration.
             sched.add("_duration_check", min(sc.system_interval, 1.0), _check_duration)
+        return sched
 
-        # Run the scheduler loop (blocks until _stop is set).
-        try:
-            sched.run(self._stop)
-        except Exception:
-            logger.exception("スケジューラループ例外")
+    def _shut_down(self) -> bool:
+        """Write what is left and close the session; whether the rows were saved.
 
-        # Graceful shutdown: the session is closed even when the last rows
-        # cannot be written.  What is recorded is written before anything is
-        # waited for, so a kill during the wait (systemd's TimeoutStopSec) loses
-        # none of it; the last reads and a walk that still runs come after, in
-        # one capped wait, and are written by a second flush.
+        The session is closed even when the last rows cannot be written.  What
+        is recorded is written before anything is waited for, so a kill during
+        the wait (systemd's TimeoutStopSec) loses none of it; the last reads and
+        a walk that still runs come after, in one capped wait, and are written
+        by a second flush.
+        """
         self._flush("signal")
         try:
             deadline = time.monotonic() + _STOP_WAIT_MAX_SEC
@@ -881,12 +900,7 @@ class Recorder:
                 pass  # only the rows of the failed final flush, reported above
             except Exception:
                 logger.exception("Storage close 例外")
-
-        # A caller that keeps running (procdiag quick diagnoses next) must get
-        # Ctrl-C back as KeyboardInterrupt instead of a no-op stop request.
-        for signum, handler in previous_handlers.items():
-            signal.signal(signum, handler)
-        return 0 if saved else 1
+        return saved
 
     # ------------------------------------------------------------------
     # Signal handling
