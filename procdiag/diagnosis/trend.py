@@ -446,6 +446,8 @@ def script_label(cmdline: Optional[str]) -> Optional[str]:
     if len(cmdline) >= CMDLINE_SAMPLE_CHARS:
         args = args[:-1]  # possibly cut short
     for arg in args:
+        if arg in ("-m", "-c"):  # python -m module: no script, only its arguments
+            return None
         name = arg.rsplit("/", 1)[-1]
         if (
             "/" in arg
