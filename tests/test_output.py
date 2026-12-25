@@ -59,6 +59,42 @@ def test_a_symlink_is_written_through(tmp_path):
     assert real.read_text() == "new"
 
 
+def test_a_symlink_to_a_file_not_made_yet_creates_that_file(tmp_path):
+    (tmp_path / "reports").mkdir()
+    link = tmp_path / "latest.txt"
+    link.symlink_to("reports/report.txt")
+    with atomic_output(link) as fh:
+        fh.write("new")
+    assert link.is_symlink()
+    assert (tmp_path / "reports" / "report.txt").read_text() == "new"
+
+
+def test_a_symlink_into_a_missing_folder_is_an_error_and_stays(tmp_path):
+    link = tmp_path / "latest.txt"
+    link.symlink_to("usb/report.txt")
+    with pytest.raises(FileNotFoundError):
+        with atomic_output(link) as fh:
+            fh.write("new")
+    assert link.is_symlink()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["latest.txt"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can enter any folder")
+def test_a_symlink_into_a_folder_that_cannot_be_entered_stays(tmp_path):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    link = tmp_path / "latest.txt"
+    link.symlink_to("locked/report.txt")
+    try:
+        with pytest.raises(PermissionError):
+            with atomic_output(link) as fh:
+                fh.write("new")
+    finally:
+        locked.chmod(0o755)
+    assert link.is_symlink()
+
+
 def test_a_device_is_opened_as_it_is():
     with atomic_output(os.devnull) as fh:
         fh.write("discarded")

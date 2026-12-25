@@ -14,7 +14,7 @@
 OOM-KILL-01 design:
 
 1. Identify processes whose last sample is significantly before the window
-   end (> ``GAP_THRESHOLD_S`` seconds) — the process disappeared while
+   end (> ``gap_threshold_s`` seconds) — the process disappeared while
    recording continued, distinguishing it from machine-wide stops.  A recorded
    kernel OOM line naming the PID (``kernel_events``) makes it a finding with
    HIGH confidence, also for a victim that its supervisor started again (same
@@ -25,7 +25,7 @@ OOM-KILL-01 design:
    a service restarted on purpose).
 2. Exclude short-lived processes, which are expected to exit.  A recorded
    kernel line needs no lifetime.  Without one the *program* must have been
-   recorded for at least ``MIN_LIFETIME_S`` seconds, from its first process to
+   recorded for at least ``min_lifetime_s`` seconds, from its first process to
    the end of its last: a service restarted by hand whose new process dies
    after 3 minutes, or a crash loop whose last process dies, is not a
    short-lived helper.  The finding shows the last process's own lifetime and,
@@ -69,38 +69,6 @@ from .trend import proc_label, script_label
 
 if TYPE_CHECKING:
     from ..storage import Storage
-
-# ---------------------------------------------------------------------------
-# Thresholds — class constants so tests can patch them without monkey-patching
-# the module-level names.
-# ---------------------------------------------------------------------------
-
-# Gap (seconds) between last proc_sample and window end that indicates the
-# process disappeared while recording continued (not a machine-wide stop).
-_GAP_THRESHOLD_S: float = 60.0
-
-# Minimum lifetime (seconds) a process must have been recorded before we
-# consider it a candidate.  Excludes short-lived helper processes.
-_MIN_LIFETIME_S: float = 600.0
-
-# Minimum RSS as a fraction of total memory for a process to be considered
-# a significant memory consumer.
-_MIN_RSS_FRACTION: float = 0.01
-
-# Width (seconds) of the memory-crisis correlation window.
-_CRISIS_WINDOW_BEFORE_S: float = 180.0
-_CRISIS_WINDOW_AFTER_S: float = 60.0
-
-# PSI full-stall threshold that signals a memory crisis.
-_PSI_MEM_FULL_THRESHOLD: float = 1.0
-
-# mem_available fraction below which the system is considered in a low-memory
-# crisis.
-_MEM_AVAIL_FRACTION: float = 0.05
-
-# Maximum number of findings to emit (sorted by last_rss descending).
-_MAX_FINDINGS: int = 5
-
 
 # ---------------------------------------------------------------------------
 # Journal helper (extracted for monkeypatching in tests)
@@ -183,15 +151,25 @@ class OomKillRule(Rule):
         "cat /proc/sys/vm/overcommit_memory",
     ]
 
-    # Class-level threshold overrides (tests may patch these).
-    gap_threshold_s: float = _GAP_THRESHOLD_S
-    min_lifetime_s: float = _MIN_LIFETIME_S
-    min_rss_fraction: float = _MIN_RSS_FRACTION
-    crisis_window_before_s: float = _CRISIS_WINDOW_BEFORE_S
-    crisis_window_after_s: float = _CRISIS_WINDOW_AFTER_S
-    psi_mem_full_threshold: float = _PSI_MEM_FULL_THRESHOLD
-    mem_avail_fraction: float = _MEM_AVAIL_FRACTION
-    max_findings: int = _MAX_FINDINGS
+    # Gap (seconds) between last proc_sample and window end that indicates the
+    # process disappeared while recording continued (not a machine-wide stop).
+    gap_threshold_s: float = 60.0
+    # Minimum lifetime (seconds) a process must have been recorded before we
+    # consider it a candidate.  Excludes short-lived helper processes.
+    min_lifetime_s: float = 600.0
+    # Minimum RSS as a fraction of total memory for a process to be considered
+    # a significant memory consumer.
+    min_rss_fraction: float = 0.01
+    # Width (seconds) of the memory-crisis correlation window.
+    crisis_window_before_s: float = 180.0
+    crisis_window_after_s: float = 60.0
+    # PSI full-stall threshold that signals a memory crisis.
+    psi_mem_full_threshold: float = 1.0
+    # mem_available fraction below which the system is considered in a
+    # low-memory crisis.
+    mem_avail_fraction: float = 0.05
+    # Maximum number of findings to emit (sorted by last_rss descending).
+    max_findings: int = 5
     positive_tunables = ("max_findings",)
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
@@ -398,9 +376,7 @@ class OomKillRule(Rule):
         sys_rows: list,
         sys_ts_list: list[float],
     ):
-        """Return the sys_sample row closest to *ts*, or None if no rows."""
-        if not sys_ts_list:
-            return None
+        """Return the sys_sample row closest to *ts*."""
         # Binary-search for the closest timestamp.
         idx = bisect.bisect_left(sys_ts_list, ts)
         if idx == 0:
@@ -500,8 +476,7 @@ class OomKillRule(Rule):
 
         # If we got OOM lines but none matched the process name,
         # still store the first line as corroborating evidence but keep MEDIUM.
-        if journal_lines:
-            finding.evidence["journal_line_unmatched"] = journal_lines[0]
+        finding.evidence["journal_line_unmatched"] = journal_lines[0]
 
 
 # ---------------------------------------------------------------------------

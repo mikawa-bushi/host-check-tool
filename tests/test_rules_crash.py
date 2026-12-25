@@ -224,7 +224,6 @@ class TestOomNoDetect:
     def test_no_finding_recording_ended_with_process(self, tmp_path):
         """Process disappeared at same time as recording end (reboot) → silent."""
         store = make_db(tmp_path, hours=2.0)
-        # die_at_hours == total_hours → gap is 0, below GAP_THRESHOLD_S=60s
         add_oom_scenario(
             store,
             name="rebootsim",

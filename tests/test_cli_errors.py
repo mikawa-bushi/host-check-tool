@@ -314,6 +314,80 @@ class TestOutputPath:
         ]
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["check", "--db", "{good}", "-o", "{link}"],
+        ["compare", "{good}", "{after}", "-o", "{link}"],
+        ["export", "--db", "{good}", "--out", "{link}"],
+        ["bundle", "--db", "{good}", "--out", "{link}"],
+    ],
+    ids=["check", "compare", "export", "bundle"],
+)
+def test_a_link_into_a_missing_folder_is_refused_and_kept(
+    runner, tmp_path, good_db, args
+):
+    after = tmp_path / "after.db"
+    shutil.copy(good_db, after)
+    link = tmp_path / "latest.out"
+    link.symlink_to("usb-not-mounted/report.out")
+    argv = [a.format(good=good_db, after=after, link=link) for a in args]
+    _assert_refused(runner.invoke(cli, argv))
+    assert link.is_symlink()
+
+
+class TestPathThatCannotBeLookedUp:
+    """A path the system cannot look up gets the one-line error on every Python.
+
+    Before 3.14, ``Path.exists`` and ``Path.is_dir`` raise for a folder the
+    user cannot enter or a name longer than the file system allows.
+    """
+
+    @pytest.fixture(params=["name-too-long", "folder-not-enterable"])
+    def unreachable(self, request, tmp_path):
+        if request.param == "name-too-long":
+            yield tmp_path / ("a" * 300)
+            return
+        if os.geteuid() == 0:
+            pytest.skip("root can enter any folder")
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        yield locked
+        locked.chmod(0o755)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["compare", "{p}/x.db", "{good}"],
+            ["compare", "{good}", "{p}/x.db"],
+            ["compare", "--db", "{p}/x.db", "--at", "2026-01-01 00:00"],
+        ],
+        ids=["before-db", "after-db", "one-db"],
+    )
+    def test_compare_reports_the_db_missing(self, runner, unreachable, good_db, args):
+        argv = [a.format(p=unreachable, good=good_db) for a in args]
+        result = runner.invoke(cli, argv)
+        assert result.exit_code == 4, result.output
+        assert isinstance(result.exception, SystemExit), repr(result.exception)
+        assert _lines(result)[0].startswith("エラー: DB ファイルが見つかりません:")
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["check", "--db", "{good}", "-o", "{p}/r.html"],
+            ["compare", "{good}", "{good}", "-o", "{p}/c.json"],
+            ["export", "--db", "{good}", "--out", "{p}/e.csv"],
+            ["bundle", "--db", "{good}", "--out", "{p}/b.tar.gz"],
+            ["init", "{p}/site"],
+        ],
+        ids=["check", "compare", "export", "bundle", "init"],
+    )
+    def test_writing_there_is_refused(self, runner, unreachable, good_db, args):
+        argv = [a.format(p=unreachable, good=good_db) for a in args]
+        _assert_refused(runner.invoke(cli, argv))
+
+
 class TestOldDb:
     """A recording made by procdiag 0.3 or older has no newer tables."""
 
