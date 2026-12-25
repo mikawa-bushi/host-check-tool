@@ -151,8 +151,8 @@ class ProcessSampler(Sampler):
         self._resolve_proc = resolve_proc
         # record_fd_limits(proc_id, soft, hard); None disables limit capture.
         self._record_fd_limits = record_fd_limits
-        # proc_ids whose FD limits are already recorded.
-        self._fd_limits_known: set[int] = set()
+        # proc_id -> the (soft, hard) FD limits recorded last.
+        self._fd_limits: dict[int, tuple[int, int]] = {}
         # PID -> psutil.Process object cache.
         self._pid_cache: dict[int, psutil.Process] = {}
         # PID -> (name, proc_id): name/cmdline are immutable per process, so
@@ -389,19 +389,22 @@ class ProcessSampler(Sampler):
         return proc_id
 
     def _capture_fd_limits(self, proc_id: int, proc: psutil.Process) -> None:
-        """Record RLIMIT_NOFILE once per identity (best effort).
+        """Record the RLIMIT_NOFILE of a new PID on its identity (best effort).
 
-        Reading another user's limits needs root, so failures are expected when
-        recording non-root; a later PID of the same identity may still succeed.
+        Every PID is read once, because a restart may bring another limit; only
+        a change is written.  Reading another user's limits needs root, so
+        failures are expected when recording non-root.
         """
-        if self._record_fd_limits is None or proc_id in self._fd_limits_known:
+        if self._record_fd_limits is None:
             return
         try:
             soft, hard = proc.rlimit(psutil.RLIMIT_NOFILE)
         except Exception:  # AccessDenied / NoSuchProcess / platform without rlimit
             return
-        self._record_fd_limits(proc_id, int(soft), int(hard))
-        self._fd_limits_known.add(proc_id)
+        limits = (int(soft), int(hard))
+        if self._fd_limits.get(proc_id) != limits:
+            self._record_fd_limits(proc_id, *limits)
+            self._fd_limits[proc_id] = limits
 
     def _io_deltas(
         self,
