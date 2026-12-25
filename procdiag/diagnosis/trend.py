@@ -12,6 +12,7 @@ from any rule's ``evaluate()`` without concern for ordering or concurrency.
 from __future__ import annotations
 
 import math
+import operator
 import statistics
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
@@ -183,6 +184,8 @@ def fit_linear(
 def _split_at_holes(
     points: list[tuple[float, float]], holes: Sequence[tuple[float, float]]
 ) -> list[list[tuple[float, float]]]:
+    if not holes:
+        return [list(points)] if points else []
     hole_starts = [start for start, _ in holes]
     segments: dict[int, list[tuple[float, float]]] = {}
     for t, v in points:
@@ -206,30 +209,28 @@ def fit_segments(
     if n < min_points:
         return None
 
-    span_hours = (
-        sum(max(t for t, _ in seg) - min(t for t, _ in seg) for seg in segments)
-        / 3600.0
-    )
-    steps = sorted(
-        b[0] - a[0] for seg in segments for a, b in zip(seg, seg[1:]) if b[0] > a[0]
-    )
+    times = [[t for t, _ in seg] for seg in segments]
+    span_hours = sum(max(ts) - min(ts) for ts in times) / 3600.0
+    steps = sorted(b - a for ts in times for a, b in zip(ts, ts[1:]) if b > a)
     step = steps[len(steps) // 2] if steps else 60.0
     if not _series_covers(span_hours, min_span_hours, len(segments), step):
         return None
 
-    ts_min = min(t for seg in segments for t, _ in seg)
-    # Convert timestamps to hours relative to the earliest point so the
-    # slope is already in (value / hour) without needing large-number arithmetic.
-    hours = [[((t - ts_min) / 3600.0, v) for t, v in seg] for seg in segments]
-    means = [
-        (statistics.fmean(x for x, _ in seg), statistics.fmean(y for _, y in seg))
-        for seg in hours
-    ]
+    # Hours from the earliest point, so the slope is already in value / hour,
+    # and each point's distance from its own segment's mean.
+    ts_min = min(min(ts) for ts in times)
+    dxs: list[float] = []
+    dys: list[float] = []
+    for ts, seg in zip(times, segments):
+        xs = [(t - ts_min) / 3600.0 for t in ts]
+        ys = [v for _, v in seg]
+        mx = statistics.fmean(xs)
+        my = statistics.fmean(ys)
+        dxs += [x - mx for x in xs]
+        dys += [y - my for y in ys]
 
-    ss_xy = sum(
-        (x - mx) * (y - my) for seg, (mx, my) in zip(hours, means) for x, y in seg
-    )
-    ss_xx = sum((x - mx) ** 2 for seg, (mx, _) in zip(hours, means) for x, _ in seg)
+    ss_xy = sum(map(operator.mul, dxs, dys))
+    ss_xx = sum([dx**2 for dx in dxs])
 
     if ss_xx == 0.0:
         # Each segment is a single instant — degenerate; cannot fit a line.
@@ -238,12 +239,8 @@ def fit_segments(
     slope = ss_xy / ss_xx
 
     # R² = 1 - SS_res / SS_tot, both around each segment's own level
-    ss_res = sum(
-        (y - my - slope * (x - mx)) ** 2
-        for seg, (mx, my) in zip(hours, means)
-        for x, y in seg
-    )
-    ss_tot = sum((y - my) ** 2 for seg, (_, my) in zip(hours, means) for _, y in seg)
+    ss_res = sum([(dy - slope * dx) ** 2 for dx, dy in zip(dxs, dys)])
+    ss_tot = sum([dy**2 for dy in dys])
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0.0 else 1.0
 
     return TrendFit(
