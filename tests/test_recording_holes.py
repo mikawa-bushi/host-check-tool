@@ -266,7 +266,7 @@ class TestRecordingHoles:
         start = now - 12 * _HOUR
         store = make_db(tmp_path, hours=12)
         config = ProcdiagConfig(sampling=SamplingConfig(system_interval=360))
-        store.set_meta("config", config.model_dump_json())
+        store.set_meta("config", config.to_json())
         _sys_rows(store, start, now, 360.0)
         proc_id = _register(store, "plc-gateway", start)
         store.buffer(

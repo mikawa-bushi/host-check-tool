@@ -24,7 +24,6 @@ Key design decisions (mirroring netdiag/Watcher):
 from __future__ import annotations
 
 import copy
-import json
 import logging
 import platform
 import signal
@@ -273,24 +272,10 @@ class Recorder:
                 "cpu_count": str(psutil.cpu_count() or ""),
                 "boot_time": str(boot_time),
                 "procdiag_version": _VERSION,
-                "config": self._config_json(),
+                "config": self._config.to_json(),
                 "started_ts": str(time.time()),
             }
         )
-
-    def _config_json(self) -> str:
-        """The config as JSON text for ``meta``.
-
-        A path from the host that is not UTF-8 (a watch dir named in Shift_JIS)
-        carries lone surrogates that pydantic cannot encode; ``json`` writes
-        them as ``\\udcNN`` escapes, which read back as the same text.
-        """
-        try:
-            return self._config.model_dump_json()
-        except ValueError:
-            return json.dumps(
-                self._config.model_dump(mode="json"), separators=(",", ":")
-            )
 
     # ------------------------------------------------------------------
     # Sampling helpers

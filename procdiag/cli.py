@@ -933,7 +933,7 @@ def quick(
     end = time.strftime("%H:%M:%S", time.localtime(time.time() + seconds))
     click.echo(f"\n[2/3] {humanize_duration(seconds)} 記録します ({end} に終わります)")
     click.echo("Ctrl-C で早めに終えても、それまでの記録を診断します。")
-    Recorder(cfg.model_copy(update={"db_path": str(db)}), duration=seconds).run()
+    Recorder(cfg.copy_with(db_path=str(db)), duration=seconds).run()
 
     diag, charts, meta_hostname = _diagnose(cfg, str(db), with_charts=True)
     # Write the report before printing anything more: when an SSH drop ended
