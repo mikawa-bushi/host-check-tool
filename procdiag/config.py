@@ -296,8 +296,8 @@ class _Model:
         """A field set after the model is built (``config.sampling.x = 2`` in a
         config file) takes the field's type, as the JSON in a recording did in
         procdiag 0.6 (a value of another kind is kept as given); the checks are not
-        run until :func:`load_config` has the finished config.  A misspelt name is an error, not a new attribute that nothing
-        reads."""
+        run until :func:`load_config` has the finished config.  A misspelt name is
+        an error, not a new attribute that nothing reads."""
         if not name.startswith("_"):
             fields = [f.name for f in dataclasses.fields(self)]
             if name not in fields:
