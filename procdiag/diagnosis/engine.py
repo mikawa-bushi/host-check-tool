@@ -24,7 +24,7 @@ import json
 import re
 import time
 import traceback
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Optional
 
 from ..config import ProcdiagConfig
@@ -129,6 +129,40 @@ def _parse_gap_delay_seconds(detail: Optional[str]) -> float:
 # ---------------------------------------------------------------------------
 # Engine
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class _RuleResults:
+    """What the rules of one run found, and what kept others from running."""
+
+    reasoning: list[str]
+    findings: list[Finding] = field(default_factory=list)
+    evaluated: list[str] = field(default_factory=list)
+    skipped: list[SkippedRule] = field(default_factory=list)
+    errored: list[str] = field(default_factory=list)
+    uncovered: list[UncoveredRule] = field(default_factory=list)
+    measurements: dict[str, list[Measurement]] = field(default_factory=dict)
+    config_notes: list[str] = field(default_factory=list)
+    unjudged_parts: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def not_recorded(self, gap: UncoveredRule) -> None:
+        self.reasoning.append(
+            f"{gap.rule_id}: 入力データが無いため未評価 ({', '.join(gap.missing)})"
+        )
+        self.uncovered.append(gap)
+
+    def too_short(
+        self, rule: Rule, why: str, *, required: float, remaining: float
+    ) -> None:
+        self.reasoning.append(f"{rule.rule_id}: {why}")
+        self.skipped.append(
+            SkippedRule(
+                rule_id=rule.rule_id,
+                title=rule.title,
+                required_hours=required,
+                remaining_hours=remaining,
+            )
+        )
 
 
 class Engine:
@@ -291,136 +325,24 @@ class Engine:
 
         # --- Step 2: run rules (per-rule observation guard) ---
         rule_classes = self.select(only=only, skip=skip)
-        raw_findings: list[Finding] = []
-        evaluated: list[str] = []
-        skipped: list[SkippedRule] = []
-        errored: list[str] = []
-        uncovered: list[UncoveredRule] = []
-        measurements: dict[str, list[Measurement]] = {}
-        config_notes: list[str] = []
-        unjudged: list[str] = []
-        unjudged_parts: dict[str, tuple[str, ...]] = {}
-        coverage_cache: dict[tuple[str, str], bool] = {}
         unobserved = (
             [p for u in store.unobserved_periods() if (p := u.within(window))]
             if has_data
             else []
         )
-
-        def not_recorded(gap: UncoveredRule) -> None:
-            reasoning.append(
-                f"{gap.rule_id}: 入力データが無いため未評価 ({', '.join(gap.missing)})"
-            )
-            uncovered.append(gap)
-
-        def too_short(
-            rule: Rule, why: str, *, required: float, remaining: float
-        ) -> None:
-            reasoning.append(f"{rule.rule_id}: {why}")
-            skipped.append(
-                SkippedRule(
-                    rule_id=rule.rule_id,
-                    title=rule.title,
-                    required_hours=required,
-                    remaining_hours=remaining,
-                )
-            )
-
+        results = _RuleResults(reasoning)
+        coverage_cache: dict[tuple[str, str], bool] = {}
         for rule_cls in rule_classes:
-            rule, config_error = configure_rule(rule_cls, self.config)
-            eff_min = rule.min_observation_hours
-            if not covers(observed_hours, eff_min):
-                too_short(
-                    rule,
-                    "観測時間不足のためスキップ "
-                    f"({observed_hours:.1f}h < {eff_min:.1f}h)",
-                    required=eff_min,
-                    remaining=max(eff_min - observed_hours, 0.1),
-                )
-                continue
-            gap = self._coverage_gap(store, rule, window, coverage_cache, unobserved)
-            if gap is not None:
-                not_recorded(gap)
-                continue
-            measured: Optional[list[Measurement]] = None
-            try:
-                missing = rule.missing_rows(store, window)
-                if missing:
-                    not_recorded(
-                        UncoveredRule(
-                            rule.rule_id,
-                            rule.title,
-                            CoverageGap.NOT_RECORDED,
-                            missing,
-                        )
-                    )
-                    continue
-                shortfall = rule.recording_shortfall_hours(store, window)
-                if shortfall > 0:
-                    shortfall = max(shortfall, 0.1)
-                    too_short(
-                        rule,
-                        "判定に必要な観測が足りないためスキップ "
-                        f"(あと {shortfall:.1f}h)",
-                        required=observed_hours + shortfall,
-                        remaining=shortfall,
-                    )
-                    continue
-                if isinstance(rule, MeasuredRule):
-                    measured = rule.assess(store, window)
-                    found = rule.report(measured)
-                else:
-                    found = rule.evaluate(store, window)
-                notes = rule.coverage_notes(store, window)
-                if notes:
-                    unjudged_parts[rule.rule_id] = notes
-                unjudged.extend(notes)
-                pending = rule.pending_parts(store, window)
-                if pending:
-                    waits = "、".join(
-                        f"{p.part} {p.subject} あと {p.remaining_hours:.1f}h"
-                        for p in pending
-                    )
-                    reasoning.append(
-                        f"{rule.rule_id}: 記録が足りず判定していない部分があります ({waits})"
-                    )
-                    skipped.extend(pending)
-            except Exception as exc:
-                msg = (
-                    f"ルール {rule.rule_id} で例外が発生しました: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                reasoning.append(msg)
-                if self.verbose:
-                    reasoning.extend(_traceback_lines(exc))
-                errored.append(rule.rule_id)
-                continue
-            evaluated.append(rule.rule_id)
-            if config_error is not None:
-                # Said for a rule that ran: a skipped one was not read with the default.
-                reasoning.append(
-                    f"{rule.rule_id}: 設定の適用に失敗 — 既定値で評価: {config_error}"
-                )
-                config_notes.append(config_error)
-            if measured is not None:
-                measurements[rule.rule_id] = measured
-
-            if self.verbose:
-                for f in found:
-                    reasoning.append(
-                        f"{f.rule_id} [{f.severity.value}] {f.subject}: {f.summary}"
-                    )
-
-            raw_findings.extend(found)
+            self._run_rule(rule_cls, store, window, coverage_cache, unobserved, results)
 
         # --- Step 3: render proposals ---
-        for finding in raw_findings:
+        for finding in results.findings:
             finding.proposal = self._render_proposal(finding, reasoning)
 
         # --- Step 4: fold ---
-        findings = fold(raw_findings)
+        findings = fold(results.findings)
         kept = {id(f) for f in findings}
-        folded = [f for f in raw_findings if id(f) not in kept]
+        folded = [f for f in results.findings if id(f) not in kept]
 
         # --- Step 5: sort ---
         findings.sort(
@@ -436,17 +358,17 @@ class Engine:
             window,
             events_in_window=has_data,
             unobserved=unobserved,
-            unjudged=unjudged,
+            unjudged=[n for notes in results.unjudged_parts.values() for n in notes],
         )
         quality.notes[:0] = load_problems
-        quality.notes.extend(config_notes)
+        quality.notes.extend(results.config_notes)
         if has_data:
             quality.notes.extend(_adjusted_config_notes(store, window))
 
         # Healthy is a verdict, so it needs data and at least one rule that ran.
         healthy = (
             has_data
-            and bool(evaluated)
+            and bool(results.evaluated)
             and not any(
                 f.severity in (Severity.WARNING, Severity.CRITICAL) for f in findings
             )
@@ -459,13 +381,13 @@ class Engine:
             quality=quality,
             no_data=not has_data,
             window=window if has_data else None,
-            evaluated_rules=evaluated if has_data else [],
-            skipped_rules=skipped,
-            errored_rules=errored,
-            uncovered_rules=uncovered,
-            unjudged_parts=unjudged_parts,
-            config_notes=config_notes,
-            measurements=measurements,
+            evaluated_rules=results.evaluated if has_data else [],
+            skipped_rules=results.skipped,
+            errored_rules=results.errored,
+            uncovered_rules=results.uncovered,
+            unjudged_parts=results.unjudged_parts,
+            config_notes=results.config_notes,
+            measurements=results.measurements,
             folded=folded,
             unobserved=unobserved,
         )
@@ -473,6 +395,102 @@ class Engine:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _run_rule(
+        self,
+        rule_cls: type[Rule],
+        store: "Storage",
+        window: Window,
+        coverage_cache: dict[tuple[str, str], bool],
+        unobserved: list[Unobserved],
+        results: _RuleResults,
+    ) -> None:
+        """Run one rule, or say why it cannot run, into *results*."""
+        rule, config_error = configure_rule(rule_cls, self.config)
+        eff_min = rule.min_observation_hours
+        if not covers(window.observed_hours, eff_min):
+            results.too_short(
+                rule,
+                "観測時間不足のためスキップ "
+                f"({window.observed_hours:.1f}h < {eff_min:.1f}h)",
+                required=eff_min,
+                remaining=max(eff_min - window.observed_hours, 0.1),
+            )
+            return
+        gap = self._coverage_gap(store, rule, window, coverage_cache, unobserved)
+        if gap is not None:
+            results.not_recorded(gap)
+            return
+        measured: Optional[list[Measurement]] = None
+        try:
+            missing = rule.missing_rows(store, window)
+            if missing:
+                results.not_recorded(
+                    UncoveredRule(
+                        rule.rule_id,
+                        rule.title,
+                        CoverageGap.NOT_RECORDED,
+                        missing,
+                    )
+                )
+                return
+            shortfall = rule.recording_shortfall_hours(store, window)
+            if shortfall > 0:
+                shortfall = max(shortfall, 0.1)
+                results.too_short(
+                    rule,
+                    "判定に必要な観測が足りないためスキップ "
+                    f"(あと {shortfall:.1f}h)",
+                    required=window.observed_hours + shortfall,
+                    remaining=shortfall,
+                )
+                return
+            if isinstance(rule, MeasuredRule):
+                measured = rule.assess(store, window)
+                found = rule.report(measured)
+            else:
+                found = rule.evaluate(store, window)
+            # tuple() here: what an extra rule returns wrong is that rule's error.
+            notes = tuple(rule.coverage_notes(store, window))
+            if notes:
+                results.unjudged_parts[rule.rule_id] = notes
+            pending = rule.pending_parts(store, window)
+            if pending:
+                waits = "、".join(
+                    f"{p.part} {p.subject} あと {p.remaining_hours:.1f}h"
+                    for p in pending
+                )
+                results.reasoning.append(
+                    f"{rule.rule_id}: 記録が足りず判定していない部分があります ({waits})"
+                )
+                results.skipped.extend(pending)
+        except Exception as exc:
+            msg = (
+                f"ルール {rule.rule_id} で例外が発生しました: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            results.reasoning.append(msg)
+            if self.verbose:
+                results.reasoning.extend(_traceback_lines(exc))
+            results.errored.append(rule.rule_id)
+            return
+        results.evaluated.append(rule.rule_id)
+        if config_error is not None:
+            # Said for a rule that ran: a skipped one was not read with the default.
+            results.reasoning.append(
+                f"{rule.rule_id}: 設定の適用に失敗 — 既定値で評価: {config_error}"
+            )
+            results.config_notes.append(config_error)
+        if measured is not None:
+            results.measurements[rule.rule_id] = measured
+
+        if self.verbose:
+            for f in found:
+                results.reasoning.append(
+                    f"{f.rule_id} [{f.severity.value}] {f.subject}: {f.summary}"
+                )
+
+        results.findings.extend(found)
 
     @staticmethod
     def _coverage_gap(
