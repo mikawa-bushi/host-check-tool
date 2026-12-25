@@ -1,4 +1,4 @@
-"""Tests for procdiag.config — Pydantic models and load_config."""
+"""Tests for procdiag.config — the config models and load_config."""
 
 from __future__ import annotations
 

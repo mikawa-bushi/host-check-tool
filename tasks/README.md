@@ -51,7 +51,7 @@ P4: T10..T12 残りルール9本(3タスク並列)    … P3完了後
 - black(line-length 88)準拠。完了前に `.venv/bin/black <所有ファイル>` を実行
 - モジュール冒頭に netdiag 流の「設計意図を語る」docstring(英語)。
   コード内コメントは英語で控えめに、**ユーザー向け文字列(CLI出力・エラー・レポート)は日本語**
-- 依存は psutil / pydantic / click と stdlib のみ。numpy・pandas・rich 禁止
+- 依存は psutil / click と stdlib のみ。numpy・pandas・rich 禁止
 - 例外の防護壁: サンプラー・ルール・ループの1単位の失敗が全体を殺してはならない
   (netdiag の `Probe.run` / `Monitor._loop` を参照)
 

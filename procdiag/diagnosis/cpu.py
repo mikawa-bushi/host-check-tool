@@ -45,19 +45,10 @@ from .trend import detect_periodicity
 if TYPE_CHECKING:
     from ..storage import Storage
 
-# ---------------------------------------------------------------------------
-# Thresholds — exposed as class attributes so tests can inject alternatives
-# ---------------------------------------------------------------------------
-
-_CPU_SINGLECORE_CORE_PCT: float = 95.0
-_CPU_SINGLECORE_AVG_MAX: float = 50.0
-_CPU_SINGLECORE_MIN_MINUTES: int = 15
 # ``avg_pct_max`` leaves room for one pinned core plus other work on a host of
 # at least this many CPUs; fewer CPUs make the pinned core a bigger share, and
 # the limit rises by the difference.
 _CPU_SINGLECORE_REFERENCE_CPUS: int = 4
-
-_CPU_PERIODIC_WARNING_COUNT: int = 5
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +87,7 @@ class CpuPeriodicRule(Rule):
 
     tol_sec: float = 120.0
     min_events: int = 3
-    warning_count: int = _CPU_PERIODIC_WARNING_COUNT
+    warning_count: int = 5
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run CPU-PERIODIC-01 against the observation window."""
@@ -111,7 +102,7 @@ class CpuPeriodicRule(Rule):
             return []
 
         timestamps = [float(row["ts"]) for row in rows]
-        trigger_type = rows[0]["trigger_type"] if rows else "cpu"
+        trigger_type = rows[0]["trigger_type"]
         recorded = [
             row["ts_min"]
             for row in store.rows(
@@ -204,10 +195,9 @@ class CpuSinglecoreRule(Rule):
         "ps -eLf | sort -k3 -rn | head -20",
     ]
 
-    # Allow tests to override thresholds.
-    core_pct_threshold: float = _CPU_SINGLECORE_CORE_PCT
-    avg_pct_max: float = _CPU_SINGLECORE_AVG_MAX
-    min_consecutive_minutes: int = _CPU_SINGLECORE_MIN_MINUTES
+    core_pct_threshold: float = 95.0
+    avg_pct_max: float = 50.0
+    min_consecutive_minutes: int = 15
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run CPU-SINGLECORE-01 against the observation window."""
@@ -337,9 +327,6 @@ def _recorded_cpu_count(store: "Storage") -> int | None:
 # CPU-SATURATION-01
 # ---------------------------------------------------------------------------
 
-_CPU_SATURATION_PSI_THRESHOLD: float = 20.0  # psi_cpu_some10 > this value
-_CPU_SATURATION_MIN_MINUTES: int = 15  # consecutive minutes required
-
 
 @register
 class CpuSaturationRule(Rule):
@@ -377,8 +364,8 @@ class CpuSaturationRule(Rule):
         "sar -u 1 10",
     ]
 
-    psi_threshold: float = _CPU_SATURATION_PSI_THRESHOLD
-    min_consecutive_minutes: int = _CPU_SATURATION_MIN_MINUTES
+    psi_threshold: float = 20.0  # psi_cpu_some10 > this value
+    min_consecutive_minutes: int = 15  # consecutive minutes required
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run CPU-SATURATION-01 against the observation window."""
@@ -387,14 +374,6 @@ class CpuSaturationRule(Rule):
             since=window.start_ts,
             until=window.end_ts,
         )
-        if not raw_rows:
-            return []
-
-        # Detect PSI absence: if all psi_cpu_some10 values are None, stay silent.
-        all_psi_none = all(r["psi_cpu_some10"] is None for r in raw_rows)
-        if all_psi_none:
-            return []
-
         saturated_episodes = sustained_minutes(
             [
                 (
@@ -441,7 +420,7 @@ class CpuSaturationRule(Rule):
                 ),
                 default=self.psi_threshold,
             )
-            duration_minutes = max(1, round((ep_end - ep_start) / 60.0) + 1)
+            duration_minutes = round((ep_end - ep_start) / 60.0) + 1
 
             subject = top_procs[0] if top_procs else "不明"
 

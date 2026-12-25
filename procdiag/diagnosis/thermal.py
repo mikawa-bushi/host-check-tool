@@ -26,18 +26,11 @@ from ..core import (
     register,
 )
 from ..core.util import humanize_duration
+from .trend import split_runs
 
 if TYPE_CHECKING:
     from ..storage import Storage
 
-# Decision boundaries (kept here so explain/report can cite them verbatim).
-_TEMP_HOT_C = 80.0
-_FREQ_THROTTLE_RATIO = 0.85  # current clock < 85% of max while hot => throttling
-# A run needs this long, and two samples to have a length at all.  25 s is
-# three samples at the default 10 s interval, with room for the jitter in when
-# the samples were taken.
-_MIN_RUN_SECONDS = 25.0
-_MIN_CONSECUTIVE_SAMPLES = 2
 # A step between samples longer than this many times the spacing of the
 # samples around it is a hole (the recorder was stopped): the samples on either
 # side are not consecutive.  The spacing is the median of this many steps on
@@ -67,10 +60,14 @@ class ThermalThrottleRule(Rule):
         "watch -n1 'grep MHz /proc/cpuinfo'",
     ]
 
-    temp_hot_c: float = _TEMP_HOT_C
-    freq_throttle_ratio: float = _FREQ_THROTTLE_RATIO
-    min_seconds: float = _MIN_RUN_SECONDS
-    min_points: int = _MIN_CONSECUTIVE_SAMPLES
+    temp_hot_c: float = 80.0
+    # current clock < 85% of max while hot => throttling
+    freq_throttle_ratio: float = 0.85
+    # A run needs this long, and two samples to have a length at all.  25 s is
+    # three samples at the default 10 s interval, with room for the jitter in
+    # when the samples were taken.
+    min_seconds: float = 25.0
+    min_points: int = 2
 
     def _hot_and_slow(self, row) -> bool:
         temp, cur, mx = (
@@ -88,17 +85,9 @@ class ThermalThrottleRule(Rule):
 
     def _runs(self, rows, joined: list[bool]) -> list[list[int]]:
         """Indexes of each stretch of hot and slow *rows* that follow one another."""
-        runs: list[list[int]] = []
-        run: list[int] = []
-        for i, row in enumerate(rows):
-            if not self._hot_and_slow(row):
-                run = []
-            elif run and joined[i - 1]:
-                run.append(i)
-            else:
-                run = [i]
-                runs.append(run)
-        return runs
+        hot = [i for i, row in enumerate(rows) if self._hot_and_slow(row)]
+        # Indexes one apart: no row that is not hot and slow lies between the two.
+        return split_runs(hot, lambda a, b: b == a + 1 and joined[a])
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         rows = store.rows("thermal_samples", since=window.start_ts, until=window.end_ts)

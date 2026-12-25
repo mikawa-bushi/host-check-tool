@@ -23,7 +23,6 @@ packages = [{ include = "procdiag" }]
 [tool.poetry.dependencies]
 python = "^3.10"
 psutil = "^7.0"
-pydantic = "^2.7"
 click = "^8.1"
 
 [tool.poetry.scripts]

@@ -22,7 +22,7 @@ bin/build_wheelhouse.sh 3.10 x86_64
 # → procdiag-wheelhouse-py3.10-x86_64.tar.gz
 ```
 
-psutil・pydantic などの C 拡張は導入先向けのバイナリ (manylinux2014 = glibc 2.17 以上。
+psutil などの C 拡張は導入先向けのバイナリ (manylinux2014 = glibc 2.17 以上。
 RHEL/CentOS 7 以降、Ubuntu 18.04 以降、Debian 9 以降) を取得するため、作成する PC の
 OS や CPU は導入先と違っていても構いません。
 
