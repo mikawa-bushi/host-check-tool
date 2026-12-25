@@ -52,20 +52,6 @@ from .trend import (
 if TYPE_CHECKING:
     from ..storage import Storage
 
-# ---------------------------------------------------------------------------
-# Thresholds — exposed as class attributes so tests can inject alternatives
-# ---------------------------------------------------------------------------
-
-# Minimum slope (FDs/h) to emit an FD-LEAK-01 WARNING.
-_FD_LEAK_SLOPE_WARNING_FD_H: float = 0.5
-# Minimum R² for the regression to be considered reliable.
-_FD_LEAK_MIN_R2: float = 0.9
-
-# Minimum slope (threads/h) to emit a THREAD-LEAK-01 WARNING.
-_THREAD_LEAK_SLOPE_WARNING_H: float = 0.5
-# Minimum R² for the regression to be considered reliable.
-_THREAD_LEAK_MIN_R2: float = 0.9
-
 # Common FD soft/hard limits used for "days to limit" estimates when the
 # process's real RLIMIT_NOFILE was not recorded (other users' processes when
 # recording non-root, or a DB from before schema v4).
@@ -75,10 +61,6 @@ _FD_HARD_LIMIT_DEFAULT: int = 4096
 # System-wide thread limit.  It is not recorded, so it is only read when the
 # check runs on the host that made the recording.
 _THREADS_MAX_PATH = Path("/proc/sys/kernel/threads-max")
-
-# ZOMBIE-01 fires only on a real accumulation: a clear upward line, not a blip.
-_ZOMBIE_SLOPE_WARNING_H: float = 0.5
-_ZOMBIE_MIN_R2: float = 0.7
 
 
 # ---------------------------------------------------------------------------
@@ -116,9 +98,10 @@ class FdLeakRule(MeasuredRule):
         "lsof -p <PID>",
     ]
 
-    # Allow tests to override thresholds on the class.
-    slope_warning_fd_h: float = _FD_LEAK_SLOPE_WARNING_FD_H
-    min_r2: float = _FD_LEAK_MIN_R2
+    # Minimum slope (FDs/h) to emit an FD-LEAK-01 WARNING.
+    slope_warning_fd_h: float = 0.5
+    # Minimum R² for the regression to be considered reliable.
+    min_r2: float = 0.9
 
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
         return fit_shortfall_hours(store, window, ("proc_rollup_1m", "ts_min"))
@@ -231,9 +214,10 @@ class ThreadLeakRule(MeasuredRule):
         "pstack <PID>",
     ]
 
-    # Allow tests to override thresholds on the class.
-    slope_warning_h: float = _THREAD_LEAK_SLOPE_WARNING_H
-    min_r2: float = _THREAD_LEAK_MIN_R2
+    # Minimum slope (threads/h) to emit a THREAD-LEAK-01 WARNING.
+    slope_warning_h: float = 0.5
+    # Minimum R² for the regression to be considered reliable.
+    min_r2: float = 0.9
 
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
         return fit_shortfall_hours(store, window, ("proc_rollup_1m", "ts_min"))
@@ -340,9 +324,10 @@ class ZombieRule(MeasuredRule):
         "ps -o ppid= -p <ZOMBIE_PID>",
     ]
 
-    # Minimum slope (zombies/h) and R² to emit INFO.
-    slope_warning_h: float = _ZOMBIE_SLOPE_WARNING_H
-    min_r2: float = _ZOMBIE_MIN_R2
+    # Minimum slope (zombies/h) and R² to emit INFO: a real accumulation is a
+    # clear upward line, not a blip.
+    slope_warning_h: float = 0.5
+    min_r2: float = 0.7
 
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
         return fit_shortfall_hours(

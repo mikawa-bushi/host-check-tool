@@ -905,47 +905,43 @@ class Storage:
             (watermark, current_minute_floor),
         ).fetchall()
 
-        if sys_rows:
-            # Group by minute bucket
-            minute_buckets: Dict[float, List[sqlite3.Row]] = defaultdict(list)
-            for row in sys_rows:
-                bucket = int(row["ts"] / 60) * 60.0
-                minute_buckets[bucket].append(row)
+        minute_buckets: Dict[float, List[sqlite3.Row]] = defaultdict(list)
+        for row in sys_rows:
+            minute_buckets[_minute(row["ts"])].append(row)
 
-            # sys_rollup_1m needs a p95, which SQLite cannot aggregate, so this
-            # one table is rolled up in Python (it is 1 row/s — small).
-            for bucket, rows in minute_buckets.items():
-                cpu_vals = _non_null(rows, "cpu_total")
-                mem_vals = _non_null(rows, "mem_used")
-                swap_out = _non_null(rows, "swap_out")
-                mem_avg = _avg(mem_vals)
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO sys_rollup_1m "
-                    "(ts_min, cpu_avg, cpu_max, cpu_p95, cpu_max_core_max, "
-                    " mem_used_avg, mem_used_max, psi_cpu_max, psi_mem_max, "
-                    " psi_io_max, swap_out_sum) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        bucket,
-                        _avg(cpu_vals),
-                        _max(cpu_vals),
-                        _p95(cpu_vals),
-                        _max(_non_null(rows, "cpu_max_core")),
-                        int(mem_avg) if mem_avg is not None else None,
-                        _max(mem_vals),
-                        _max(_non_null(rows, "psi_cpu_some10")),
-                        _max(_non_null(rows, "psi_mem_some10")),
-                        _max(_non_null(rows, "psi_io_some10")),
-                        sum(swap_out) if swap_out else None,
-                    ),
-                )
+        # sys_rollup_1m needs a p95, which SQLite cannot aggregate, so this
+        # one table is rolled up in Python (it is 1 row/s — small).
+        for bucket, rows in minute_buckets.items():
+            cpu_vals = _non_null(rows, "cpu_total")
+            mem_vals = _non_null(rows, "mem_used")
+            swap_out = _non_null(rows, "swap_out")
+            mem_avg = _avg(mem_vals)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO sys_rollup_1m "
+                "(ts_min, cpu_avg, cpu_max, cpu_p95, cpu_max_core_max, "
+                " mem_used_avg, mem_used_max, psi_cpu_max, psi_mem_max, "
+                " psi_io_max, swap_out_sum) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    bucket,
+                    _avg(cpu_vals),
+                    _max(cpu_vals),
+                    _p95(cpu_vals),
+                    _max(_non_null(rows, "cpu_max_core")),
+                    int(mem_avg) if mem_avg is not None else None,
+                    _max(mem_vals),
+                    _max(_non_null(rows, "psi_cpu_some10")),
+                    _max(_non_null(rows, "psi_mem_some10")),
+                    _max(_non_null(rows, "psi_io_some10")),
+                    sum(swap_out) if swap_out else None,
+                ),
+            )
 
         # --- proc_pid_rollup_1m (SQL aggregation) ---
         # proc_samples is the dominant volume (processes × ticks); aggregate it
         # in SQLite (AVG/MAX) rather than pulling every row into Python.  No
         # percentile column here, so a single INSERT…SELECT…GROUP BY suffices.
-        # AVG/MAX return NULL for an all-NULL group, matching the previous
-        # Python ``_avg([]) -> None`` / ``max(...) if vals else None`` semantics.
+        # AVG/MAX give NULL for a group whose values are all NULL.
         self.conn.execute(
             "INSERT OR REPLACE INTO proc_pid_rollup_1m "
             "(ts_min, proc_id, pid, cpu_avg, cpu_max, rss_avg, rss_max, "
@@ -961,8 +957,7 @@ class Storage:
         )
 
         # --- cg_rollup_1m (SQL aggregation) ---
-        # COALESCE(SUM(...), 0) reproduces the previous Python ``sum(empty) == 0``
-        # for the delta columns, while mem AVG/MAX stay NULL on an all-NULL group.
+        # SQL SUM of an all-NULL group is NULL, not 0.
         self.conn.execute(
             "INSERT OR REPLACE INTO cg_rollup_1m "
             "(ts_min, cg_id, cpu_usec_sum, mem_avg, mem_max, "
@@ -1103,6 +1098,12 @@ class Storage:
         except sqlite3.Error as exc:
             logger.warning("DBサイズガード: イベント記録失敗 (%s): %s", kind, exc)
 
+    def _free_bytes(self) -> int:
+        try:
+            return shutil.disk_usage(self.path.parent).free
+        except OSError:
+            return 0
+
     def _vacuum(self, result_size: int) -> bool:
         """VACUUM when the disk can hold its copy; True when it ran.
 
@@ -1114,10 +1115,7 @@ class Storage:
         hourly run tries again.
         """
         needed = 2 * result_size
-        try:
-            free = shutil.disk_usage(self.path.parent).free
-        except OSError:
-            free = 0
+        free = self._free_bytes()
         if free < needed:
             logger.warning(
                 "DBサイズガード: VACUUM を見送り (空き %d MB < 必要 %d MB)",
@@ -1191,19 +1189,13 @@ class Storage:
             (bool, False when the VACUUM was skipped or failed).
         """
 
-        def free_bytes() -> int:
-            try:
-                return shutil.disk_usage(self.path.parent).free
-            except OSError:
-                return 0
-
         def fits(size: int) -> bool:
             """Would the DB be *size* bytes and the limits still hold?"""
             if max_bytes is not None and size > max_bytes:
                 return False
             if min_free_bytes is not None:
                 returned = self._disk_bytes() - size
-                if free_bytes() + returned < min_free_bytes:
+                if self._free_bytes() + returned < min_free_bytes:
                     return False
             return True
 
@@ -1220,11 +1212,11 @@ class Storage:
         if fits(self._disk_bytes()):
             return {"triggered": False}
 
-        low_disk = min_free_bytes is not None and free_bytes() < min_free_bytes
+        low_disk = min_free_bytes is not None and self._free_bytes() < min_free_bytes
 
         def can_vacuum(size: int) -> bool:
             # The WAL the cuts grew is given back before the VACUUM runs.
-            return free_bytes() + self._wal_bytes() >= 2 * size
+            return self._free_bytes() + self._wal_bytes() >= 2 * size
 
         def goal(size: int) -> bool:
             return fits(size) and (can_vacuum(size) or not low_disk)
@@ -1236,7 +1228,7 @@ class Storage:
             if min_free_bytes is None:
                 return False
             least = self._vacuum_size_bounds()[0]
-            return free_bytes() + self._disk_bytes() - least < min_free_bytes
+            return self._free_bytes() + self._disk_bytes() - least < min_free_bytes
 
         file_bytes = self.path.stat().st_size
         unreachable = False
@@ -1255,9 +1247,8 @@ class Storage:
             keep = len(applied)
             if not goal(sizes[-1]):
                 if not can_vacuum(sizes[-1]):
-                    target = (1 - _GUARD_HOLD_SLACK) * file_bytes
-                    keep = next(
-                        (i for i, size in enumerate(sizes) if size <= target), keep
+                    keep = _fewest_rungs_within(
+                        sizes, (1 - _GUARD_HOLD_SLACK) * file_bytes
                     )
                 elif floor_out_of_reach():
                     # Not even the least a VACUUM can leave at the bottom rung
@@ -1267,14 +1258,7 @@ class Storage:
                     # error leaves room, every rung stays and the VACUUM that
                     # follows settles it.
                     unreachable = True
-                    keep = next(
-                        (
-                            i
-                            for i, size in enumerate(sizes)
-                            if max_bytes is None or size <= max_bytes
-                        ),
-                        keep,
-                    )
+                    keep = _fewest_rungs_within(sizes, max_bytes)
             if keep < len(applied):
                 self.conn.execute(f"ROLLBACK TO guard_{keep}")
             self.conn.commit()
@@ -1305,7 +1289,7 @@ class Storage:
         wal_failure = self._truncate_wal()
         size_after = self._disk_bytes()
         if vacuumed and not unreachable and min_free_bytes is not None:
-            free_after = free_bytes()
+            free_after = self._free_bytes()
             if free_after < min_free_bytes:
                 self._guard_event(
                     "db_guard_error",
@@ -1431,13 +1415,9 @@ class Storage:
         if subject_col is not None and subject is not None:
             q += f" AND {subject_col} = ?"
             params.append(subject)
-        if since is not None:
-            q += f" AND {ts_col} >= ?"
-            params.append(since)
-        if until is not None:
-            q += f" AND {ts_col} <= ?"
-            params.append(until)
-        q += f" ORDER BY {ts_col}"
+        window, window_params = _window_filter(ts_col, since, until)
+        q += f"{window} ORDER BY {ts_col}"
+        params += window_params
 
         return [(r[0], r[1]) for r in self.conn.execute(q, params)]
 
@@ -1472,15 +1452,8 @@ class Storage:
             raise ValueError(
                 f"テーブル {table} には時刻列がないため since/until は使えません"
             )
-        conditions = "1=1"
-        p: List[Any] = []
-
-        if since is not None:
-            conditions += f" AND {ts_col} >= ?"
-            p.append(since)
-        if until is not None:
-            conditions += f" AND {ts_col} <= ?"
-            p.append(until)
+        window, p = _window_filter(ts_col, since, until)
+        conditions = "1=1" + window
         if where:
             conditions += f" AND ({where})"
             p.extend(params)
@@ -1536,17 +1509,11 @@ class Storage:
         window detection) never materialise a long recording into Python.
         """
         ts_col = _ts_column(table)
+        window, params = _window_filter(ts_col, since, until)
         q = (
             f"SELECT MIN({ts_col}) AS lo, MAX({ts_col}) AS hi"
-            f" FROM {self._source(table)} WHERE 1=1"
+            f" FROM {self._source(table)} WHERE 1=1{window}"
         )
-        params: List[Any] = []
-        if since is not None:
-            q += f" AND {ts_col} >= ?"
-            params.append(since)
-        if until is not None:
-            q += f" AND {ts_col} <= ?"
-            params.append(until)
         if before is not None:
             q += f" AND {ts_col} < ?"
             params.append(before)
@@ -1562,18 +1529,12 @@ class Storage:
 
         Both are ``None`` when no sample carries a ``self_cpu`` value.
         """
-        q = (
+        window, params = _window_filter("ts", since, until)
+        row = self.conn.execute(
             "SELECT AVG(self_cpu) AS avg, MAX(self_cpu) AS max FROM sys_samples "
-            "WHERE self_cpu IS NOT NULL"
-        )
-        params: List[Any] = []
-        if since is not None:
-            q += " AND ts >= ?"
-            params.append(since)
-        if until is not None:
-            q += " AND ts <= ?"
-            params.append(until)
-        row = self.conn.execute(q, params).fetchone()
+            "WHERE self_cpu IS NOT NULL" + window,
+            params,
+        ).fetchone()
         return row["avg"], row["max"]
 
     def missing_io_ratio(self, since: float, until: float) -> Optional[float]:
@@ -1746,15 +1707,10 @@ class Storage:
         """
         horizon = _clock_horizon()
         before = horizon if before is None else min(before, horizon)
-        found = [
-            bounds
+        return _span(
+            self.time_bounds(table, since, until, before=before)
             for table in ("sys_samples", "sys_rollup_1m")
-            if (bounds := self.time_bounds(table, since, until, before=before))
-            is not None
-        ]
-        if not found:
-            return None
-        return min(lo for lo, _ in found), max(hi for _, hi in found)
+        )
 
     def events_end(self, until: float) -> float:
         """Where a window ending at *until* stops reading event rows.
@@ -1778,14 +1734,10 @@ class Storage:
         boot), so no window includes them.
         """
         horizon = _clock_horizon()
-        found = [
-            bounds
+        return _span(
+            self.time_bounds(table, since=horizon)
             for table in ("sys_samples", "sys_rollup_1m")
-            if (bounds := self.time_bounds(table, since=horizon)) is not None
-        ]
-        if not found:
-            return None
-        return min(lo for lo, _ in found), max(hi for _, hi in found)
+        )
 
     def system_holes(
         self, since: float, until: float, *, longer_than: float
@@ -2012,9 +1964,44 @@ class Storage:
 # ---------------------------------------------------------------------------
 
 
+def _window_filter(
+    ts_col: Optional[str], since: Optional[float], until: Optional[float]
+) -> Tuple[str, List[Any]]:
+    sql = ""
+    params: List[Any] = []
+    if since is not None:
+        sql += f" AND {ts_col} >= ?"
+        params.append(since)
+    if until is not None:
+        sql += f" AND {ts_col} <= ?"
+        params.append(until)
+    return sql, params
+
+
+def _span(
+    bounds: Iterable[Optional[Tuple[float, float]]],
+) -> Optional[Tuple[float, float]]:
+    found = [pair for pair in bounds if pair is not None]
+    if not found:
+        return None
+    return min(lo for lo, _ in found), max(hi for _, hi in found)
+
+
 def _minute(ts: float) -> float:
     """Start of the minute *ts* falls in (the ``ts_min`` of its rollup row)."""
     return int(ts / 60) * 60.0
+
+
+def _fewest_rungs_within(sizes: List[int], limit: Optional[float]) -> int:
+    """How many rungs to keep so the estimate is at most *limit*.
+
+    ``sizes[i]`` is the estimate after *i* rungs; all of them are kept when
+    none is within *limit*, and none when there is no limit.
+    """
+    return next(
+        (i for i, size in enumerate(sizes) if limit is None or size <= limit),
+        len(sizes) - 1,
+    )
 
 
 def _storable_row(row: tuple) -> tuple:
