@@ -10,7 +10,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from ..core.util import humanize_bytes, local_minute, neutralize, shell_quote
+from ..core.util import (
+    humanize_bytes,
+    humanize_duration,
+    local_minute,
+    neutralize,
+    shell_quote,
+)
 
 Evidence = Mapping[str, Any]
 
@@ -867,18 +873,19 @@ def _service_restart(ev: Evidence) -> str:
 def _swap_thrash(ev: Evidence) -> str:
     samples = _inert(ev["thrash_event_count"])
     episodes = _inert(ev["episode_count"])
-    minutes = _inert(ev["duration_minutes"])
+    total = humanize_duration(round(ev["duration_minutes"] * 60))
+    longest = humanize_duration(round(ev["longest_episode_minutes"] * 60))
     return "\n".join(
         [
             f"[検出] スワップスラッシングを検出 — swap_in と swap_out が {samples} "
-            f"サンプルで同時発生し ({episodes} 回、合計 {minutes}分間)、psi_mem_full10 "
+            f"サンプルで同時発生し ({episodes} 回、合計 {total})、psi_mem_full10 "
             f"最大 {_inert(ev['peak_psi_mem_full10'])}%。メモリの内容がスワップと"
             "物理メモリの間で双方向に入れ替わり、システムが著しく低速化しています",
             "[根拠] sys_samples の swap_in > 0 かつ swap_out > 0 かつ psi_mem_full10 > 0"
             f" が同一サンプルで同時発生: {samples} 件。swap_in 累計 "
             f"{_inert(humanize_bytes(ev['swap_in_total_bytes']))}、swap_out 累計 "
             f"{_inert(humanize_bytes(ev['swap_out_total_bytes']))}。発生 {episodes} 回 "
-            f"(最長 {_inert(ev['longest_episode_minutes'])}分間、合計 {minutes}分間)。"
+            f"(最長 {longest}、合計 {total})。"
             "5 分以上空いた発生は別の回として数えています。",
             "[暫定対処] 即座に `free -h` でメモリ残量を確認してください。"
             "`ps -eo pid,comm,rss --sort=-rss | head -10` で最大消費プロセスを特定し、"

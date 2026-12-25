@@ -1874,6 +1874,62 @@ class TestSwapThrashNumbers:
         assert f.evidence["duration_minutes"] == 2
         store.close()
 
+    @pytest.mark.parametrize(
+        ("starts", "seconds", "total", "longest"),
+        [
+            (range(100, 8100, 400), 1, "20秒", "1秒"),
+            ([100], 31, "31秒", "31秒"),
+            ([100], 600, "10分", "10分"),
+            ([100, 200], 2, "4秒", "4秒"),
+        ],
+        ids=["20 blips", "31 s", "10 min", "2 blips of one episode"],
+    )
+    def test_the_time_is_that_of_the_samples_that_thrashed(
+        self, tmp_path, starts, seconds, total, longest
+    ):
+        store = make_db(tmp_path)
+        hot = {s + i for s in starts for i in range(seconds)}
+        store.buffer(
+            "sys_samples",
+            [
+                _sys_sample(
+                    _T0 + i,
+                    swap_in=_PAGE if i in hot else 0,
+                    swap_out=_PAGE if i in hot else 0,
+                    psi_mem_full10=2.0 if i in hot else 0.0,
+                )
+                for i in range(3 * 3600)
+            ],
+        )
+        store.flush(reason="synth")
+
+        (f,) = _run(store, "SWAP-THRASH-01")
+
+        assert f"合計{total}、" in f.summary
+        assert f"(最長 {longest}、合計 {total})" in f.proposal
+        store.close()
+
+    def test_the_time_nothing_was_recorded_is_not_thrashing(self, tmp_path):
+        store = make_db(tmp_path)
+        store.buffer(
+            "sys_samples",
+            [
+                _sys_sample(
+                    _T0 + i,
+                    swap_in=_PAGE if i == 7200 else 0,
+                    swap_out=_PAGE if i == 7200 else 0,
+                    psi_mem_full10=2.0 if i == 7200 else 0.0,
+                )
+                for i in (*range(3600), *range(7200, 10800))
+            ],
+        )
+        store.flush(reason="synth")
+
+        (f,) = _run(store, "SWAP-THRASH-01")
+
+        assert "合計1秒、" in f.summary
+        store.close()
+
 
 # ---------------------------------------------------------------------------
 # ZOMBIE-01

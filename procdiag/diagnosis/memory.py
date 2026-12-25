@@ -43,7 +43,7 @@ from ..core import (
     Window,
     register,
 )
-from ..core.util import humanize_bytes
+from ..core.util import humanize_bytes, humanize_duration
 from .trend import (
     ProcessColumns,
     ProcessTrendRule,
@@ -728,15 +728,24 @@ class SwapThrashRule(Rule):
         thrash_start = min(r["ts"] for r in thrash_rows)
         thrash_end = max(r["ts"] for r in thrash_rows)
 
-        episode_minutes = [
-            round((run[-1]["ts"] - run[0]["ts"]) / 60.0) + 1
+        # swap_in / swap_out count since the sample before, so that is the time a
+        # sample stands for; after a hole, the usual step.
+        steps = {b["ts"]: b["ts"] - a["ts"] for a, b in zip(raw_rows, raw_rows[1:])}
+        usual = statistics.median(steps.values()) if steps else 0.0
+
+        def seconds(row: Mapping[str, Any]) -> float:
+            step = steps.get(row["ts"], usual)
+            return step if step <= _SWAP_THRASH_EPISODE_GAP_SECONDS else usual
+
+        episode_seconds = [
+            sum(map(seconds, run))
             for run in split_runs(
                 thrash_rows,
                 lambda a, b: b["ts"] - a["ts"] <= _SWAP_THRASH_EPISODE_GAP_SECONDS,
             )
         ]
-        duration_minutes = sum(episode_minutes)
-        episode_count = len(episode_minutes)
+        duration = sum(episode_seconds)
+        episode_count = len(episode_seconds)
 
         evidence = {
             "thrash_event_count": len(thrash_rows),
@@ -746,13 +755,13 @@ class SwapThrashRule(Rule):
             "period_start": thrash_start,
             "period_end": thrash_end,
             "episode_count": episode_count,
-            "longest_episode_minutes": max(episode_minutes),
-            "duration_minutes": duration_minutes,
+            "longest_episode_minutes": round(max(episode_seconds) / 60, 3),
+            "duration_minutes": round(duration / 60, 3),
         }
 
         summary = (
             f"スワップスラッシング: {len(thrash_rows)} サンプルで swap_in/out 同時発生"
-            f" ({episode_count}回、合計{duration_minutes}分間、"
+            f" ({episode_count}回、合計{humanize_duration(round(duration))}、"
             f"psi_mem_full10 最大 {peak_psi_full:.1f}%)"
         )
 
