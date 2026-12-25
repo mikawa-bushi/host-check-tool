@@ -125,7 +125,7 @@ def _cpu_singlecore(ev: Evidence) -> str:
     top = ev["top_processes"]
     cpus = ev.get("cpu_count")
     python = ""
-    if ev.get("has_python_process"):
+    if top and "python" in top[0].lower():
         python = (
             f" Python プロセス ({_inert(top[0])}) が原因の場合: "
             "GIL(Global Interpreter Lock)による制約の可能性があります。"
@@ -461,6 +461,11 @@ def _io_bottleneck(ev: Evidence) -> str:
     minutes = f"{ev['duration_minutes']:.1f}"
     writers = ev["top_writers"]
     groups = ev["top_cg_writers"]
+    # At low confidence the processes procdiag could read are not the cause.
+    if ev["confidence"] == "low":
+        suspect = groups[0]["unit_path"] if groups else ""
+    else:
+        suspect = writers[0]["name"] if writers else ""
     grounds = ""
     if writers:
         grounds += (
@@ -483,11 +488,7 @@ def _io_bottleneck(ev: Evidence) -> str:
             f"超えていた秒が 1 分の半分以上を占める分が、連続 {minutes}分。" + grounds,
             "[暫定対処] `iostat -x 1 5` でデバイス別のI/O使用率を確認してください。"
             "`iotop -ao` で現在のI/Oトッププロセスを特定できます。"
-            + (
-                f"特に {_inert(writers[0]['name'])} の動作を確認してください。"
-                if writers
-                else ""
-            ),
+            + (f"特に {_inert(suspect)} の動作を確認してください。" if suspect else ""),
             "[恒久対処] (1) I/O の多いプロセスにI/O優先度を設定 (`ionice -c 3 -p <PID>`)。"
             "(2) ログローテーション・バックアップ処理を低負荷時間帯に移動。"
             "(3) SSD化またはRAID/LVMによるI/O分散の検討。"

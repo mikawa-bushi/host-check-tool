@@ -412,9 +412,10 @@ class IoBottleneckRule(Rule):
     ``min_duration_minutes`` such minutes (see ``episodes``), so seconds of
     pressure and recording gaps are never read as minutes.  The evidence block
     ranks the processes by what they read and wrote during that run, from
-    ``proc_samples``; when all per-process I/O counters are NULL (non-root
-    execution), the rule falls back to ``cg_samples``; when neither source has
-    data, the rule is silent.
+    ``proc_samples``.  When some or all per-process I/O counters are NULL
+    (non-root execution), it lists the cgroups of ``cg_samples`` too, and blames
+    a cgroup when that one did much more I/O than every readable process
+    together; when neither source has data, the rule is silent.
     """
 
     rule_id = "IO-BOTTLENECK-01"
@@ -471,70 +472,57 @@ class IoBottleneckRule(Rule):
         ep_stop = ep_end + MINUTE
         duration_minutes = (ep_stop - ep_start) / MINUTE
 
-        above_values = [
+        pressures = [
             row["psi_io_some10"]
             for row in sys_rows
-            if ep_start <= row["ts"] < ep_stop
-            and row["psi_io_some10"] is not None
-            and row["psi_io_some10"] > self.psi_threshold
+            if ep_start <= row["ts"] < ep_stop and row["psi_io_some10"] is not None
         ]
-        psi_avg = sum(above_values) / len(above_values)
+        psi_avg = sum(pressures) / len(pressures)
 
         # The culprits are ranked by what they read and wrote while the pressure
         # lasted, not over the whole window.
-        proc_rows = store.rows(
-            "proc_samples",
-            since=window.start_ts,
-            until=window.end_ts,
-        )
-        io_available = any(
-            r["io_write_delta"] is not None or r["io_read_delta"] is not None
+        proc_rows = [
+            r
+            for r in store.rows("proc_samples", since=ep_start, until=ep_stop)
+            if r["ts"] < ep_stop
+        ]
+        readable = [
+            r
             for r in proc_rows
-        )
-
-        top_writers: list[dict] = []
-        top_cg_writers: list[dict] = []
+            if r["io_write_delta"] is not None or r["io_read_delta"] is not None
+        ]
+        writers = _top_io(readable, "proc_id", "io_read_delta", "io_write_delta")
+        groups: list[tuple[int, int, int]] = []
         confidence = Confidence.HIGH
 
-        if io_available:
-            episode_rows = [r for r in proc_rows if ep_start <= r["ts"] < ep_stop]
-            for proc_id, read, write in _top_io(
-                episode_rows, "proc_id", "io_read_delta", "io_write_delta", self.top_n
-            ):
-                top_writers.append(
-                    {"name": store.proc_name(proc_id)} | _io_megabytes(read, write)
+        # Without root the counters of other users' processes are NULL.  The
+        # cgroups count them, and say whether one of them did the I/O.
+        if len(readable) < len(proc_rows) or not proc_rows:
+            cg_rows = [
+                r
+                for r in store.rows("cg_samples", since=ep_start, until=ep_stop)
+                if r["ts"] < ep_stop
+                and (
+                    r["io_wbytes_delta"] is not None or r["io_rbytes_delta"] is not None
                 )
-
-        else:
-            # Fallback: try cg_samples.
-            cg_rows = store.rows(
-                "cg_samples",
-                since=window.start_ts,
-                until=window.end_ts,
-            )
-            cg_io_available = any(
-                r["io_wbytes_delta"] is not None or r["io_rbytes_delta"] is not None
-                for r in cg_rows
-            )
-
-            if not cg_io_available:
+            ]
+            if not cg_rows and not readable:
                 # Neither proc nor cgroup data — stay silent.
                 return []
+            groups = _top_io(cg_rows, "cg_id", "io_rbytes_delta", "io_wbytes_delta")
+            seen = sum(read + write for _, read, write in writers)
+            most = sum(groups[0][1:]) if groups else 0
+            if not readable or most > _HIDDEN_IO_FACTOR * seen:
+                confidence = Confidence.LOW
 
-            confidence = Confidence.LOW
-
-            episode_cg_rows = [r for r in cg_rows if ep_start <= r["ts"] < ep_stop]
-            for cg_id, read, write in _top_io(
-                episode_cg_rows,
-                "cg_id",
-                "io_rbytes_delta",
-                "io_wbytes_delta",
-                self.top_n,
-            ):
-                top_cg_writers.append(
-                    {"unit_path": store.cg_unit_path(cg_id)}
-                    | _io_megabytes(read, write)
-                )
+        top_writers = [
+            {"name": store.proc_name(i)} | _io_megabytes(read, write)
+            for i, read, write in writers[: self.top_n]
+        ]
+        top_cg_writers = [
+            {"unit_path": store.cg_unit_path(i)} | _io_megabytes(read, write)
+            for i, read, write in groups[: self.top_n]
+        ]
 
         evidence = {
             "psi_io_avg": psi_avg,
@@ -565,17 +553,23 @@ class IoBottleneckRule(Rule):
         ]
 
 
+# A cgroup that read and wrote this many times what every readable process did
+# together holds a process procdiag could not read.  Less than that can be the
+# readahead and metadata only the cgroup counts.
+_HIDDEN_IO_FACTOR = 2.0
+
+
 def _top_io(
-    rows: list, key: str, read_col: str, write_col: str, top_n: int
+    rows: list, key: str, read_col: str, write_col: str
 ) -> list[tuple[int, int, int]]:
-    """``(id, bytes read, bytes written)`` of the *top_n* ids by read + write."""
+    """``(id, bytes read, bytes written)`` of each id with I/O, the most first."""
     totals: dict[int, list[int]] = {}
     for row in rows:
         read_write = totals.setdefault(row[key], [0, 0])
         read_write[0] += row[read_col] or 0
         read_write[1] += row[write_col] or 0
     ranked = sorted(totals.items(), key=lambda kv: sum(kv[1]), reverse=True)
-    return [(i, read, write) for i, (read, write) in ranked[:top_n] if read + write]
+    return [(i, read, write) for i, (read, write) in ranked if read + write]
 
 
 def _io_megabytes(read: int, write: int) -> dict[str, float]:
