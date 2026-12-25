@@ -30,14 +30,14 @@ OOM-KILL-01 design:
    after 3 minutes, or a crash loop whose last process dies, is not a
    short-lived helper.  The finding shows the last process's own lifetime and,
    when only the program's passed, the program's.
-3. Exclude trivial consumers: the RSS of the last sample must be >= 1% of
-   estimated total memory (``mem_used + mem_available`` from the nearest
-   sys_sample).  This estimation is documented as approximate in the method
-   body.
-4. Correlate with a memory-crisis window: if ``sys_samples`` in
+3. Correlate with a memory-crisis window: if ``sys_samples`` in
    ``[last_ts - 180s, last_ts + 60s]`` contains any row where
    ``psi_mem_full10 >= 1.0`` OR ``swap_out > 0`` OR
    ``mem_available < 5% of mem_total``, the process is flagged.
+4. Exclude trivial consumers: the RSS of the last sample must be >= 1% of
+   estimated total memory (``mem_used + mem_available`` from the nearest
+   sys_sample).  This estimation is documented as approximate in the method
+   body.
 5. All four conditions met → Finding(WARNING, MEDIUM, subject=process name).
 6. Each kernel-confirmed kill is a finding of its own; a program is at most
    one more.  Cap at 5: kernel-confirmed first, then by last RSS descending.
@@ -53,6 +53,7 @@ from __future__ import annotations
 import bisect
 import itertools
 import re
+from operator import itemgetter
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 from .. import kernlog
@@ -69,7 +70,7 @@ from ..core import (
 from .trend import proc_label, script_label
 
 if TYPE_CHECKING:
-    from ..storage import Storage
+    from ..storage import ProcIdentity, Storage
 
 # ---------------------------------------------------------------------------
 # Journal helper (extracted for monkeypatching in tests)
@@ -109,6 +110,20 @@ class _ProcessSpan(NamedTuple):
     pid: int
     first_ts: float
     last_ts: float
+
+
+class _Candidate(NamedTuple):
+    """A process that disappeared as one killed for memory would.
+
+    ``program_lifetime`` runs from the first sample of its program.  Without a
+    ``kernel_line`` it always has a ``mem_total`` and a ``crisis``.
+    """
+
+    span: _ProcessSpan
+    program_lifetime: float
+    kernel_line: Optional[str]
+    mem_total: Optional[int]
+    crisis: Optional[dict]
 
 
 def _process_spans(store: "Storage", window: Window) -> list[_ProcessSpan]:
@@ -247,14 +262,44 @@ class OomKillRule(Rule):
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run OOM-KILL-01 against the observation window."""
+        candidates = self._candidates(store, window)
+        identities = store.proc_identities()
+        last_rss_of = _last_rss(store, [c.span for c in candidates])
+        findings: list[Finding] = []
+        for candidate in candidates:
+            span = candidate.span
+            last_rss = last_rss_of.get((span.proc_id, span.pid), 0)
+            # --- Condition 4: process was a significant memory consumer ---
+            if (
+                candidate.kernel_line is None
+                and last_rss < candidate.mem_total * self.min_rss_fraction
+            ):
+                continue
+            findings.append(
+                self._finding(candidate, last_rss, identities.get(span.proc_id), window)
+            )
+
+        # --- The kernel's own kills first, cap at max_findings ---
+        findings.sort(
+            key=lambda f: ("kernel_line" in f.evidence, f.evidence["last_rss_bytes"]),
+            reverse=True,
+        )
+        findings = findings[: self.max_findings]
+
+        # --- Optional: journal probe to elevate confidence ---
+        for finding in findings:
+            if "kernel_line" not in finding.evidence:
+                self._try_elevate_confidence(finding)
+
+        return findings
+
+    def _candidates(self, store: "Storage", window: Window) -> list[_Candidate]:
+        """The processes that may have been killed, whatever their size."""
         sys_rows = store.rows(
             "sys_samples",
             since=window.start_ts,
             until=window.end_ts,
         )
-        # Index by ts for fast nearest-neighbour search.
-        sys_ts_list = [r["ts"] for r in sys_rows]
-
         if not sys_rows:
             return []
 
@@ -270,14 +315,11 @@ class OomKillRule(Rule):
         )
         # Reading every process sample is the expensive part, and only a crisis
         # or a kernel line can make one of them a finding.
-        largest_total = max(
-            (self._estimate_mem_total(row) or 0 for row in sys_rows), default=0
-        )
+        largest_total = max(self._estimate_mem_total(row) or 0 for row in sys_rows)
         if not oom_lines and not self._find_crisis_indicator(
-            sys_rows, sys_ts_list, window.start_ts, window.end_ts, largest_total
+            sys_rows, window.start_ts, window.end_ts, largest_total
         ):
             return []
-        identities = store.proc_identities()
 
         # The kernel's line names the process it killed, also one its supervisor
         # started again.  Without it, a program is judged by its last process:
@@ -287,8 +329,7 @@ class OomKillRule(Rule):
         by_program: dict[int, list[_ProcessSpan]] = {}
         for span in _process_spans(store, window):
             by_program.setdefault(span.proc_id, []).append(span)
-        # (process, kernel line, first sample of its program, memory, crisis)
-        candidates: list[tuple] = []
+        candidates: list[_Candidate] = []
         for processes in by_program.values():
             last = max(processes, key=lambda span: span.last_ts)
             program_first_ts = min(span.first_ts for span in processes)
@@ -306,14 +347,13 @@ class OomKillRule(Rule):
                 if kernel_line is None and program_lifetime < self.min_lifetime_s:
                     continue
 
-                # --- Condition 4: memory crisis correlated with disappearance ---
+                # --- Condition 3: memory crisis correlated with disappearance ---
                 mem_total = self._estimate_mem_total(
-                    self._nearest_sys_sample(span.last_ts, sys_rows, sys_ts_list)
+                    self._nearest_sys_sample(span.last_ts, sys_rows)
                 )
                 crisis = (
                     self._find_crisis_indicator(
                         sys_rows,
-                        sys_ts_list,
                         span.last_ts - self.crisis_window_before_s,
                         span.last_ts + self.crisis_window_after_s,
                         mem_total,
@@ -324,94 +364,73 @@ class OomKillRule(Rule):
                 if kernel_line is None and crisis is None:
                     continue
                 candidates.append(
-                    (span, kernel_line, program_first_ts, mem_total, crisis)
+                    _Candidate(span, program_lifetime, kernel_line, mem_total, crisis)
                 )
+        return candidates
 
-        last_rss_of = _last_rss(store, [span for span, *_ in candidates])
-        findings: list[Finding] = []
-        for span, kernel_line, program_first_ts, mem_total, crisis in candidates:
-            proc_id, pid, first_ts, last_ts = span
-            # --- Condition 3: process was a significant memory consumer ---
-            last_rss = last_rss_of.get((proc_id, pid), 0)
-            if kernel_line is None and last_rss < mem_total * self.min_rss_fraction:
-                continue
+    def _finding(
+        self,
+        candidate: _Candidate,
+        last_rss: int,
+        identity: Optional["ProcIdentity"],
+        window: Window,
+    ) -> Finding:
+        proc_id, pid, first_ts, last_ts = candidate.span
+        kernel_line = candidate.kernel_line
+        mem_total = candidate.mem_total
+        crisis = candidate.crisis
+        lifetime = last_ts - first_ts
+        process_name = identity.name if identity else f"proc_{proc_id}"
 
-            gap = window.end_ts - last_ts
-            lifetime = last_ts - first_ts
-            program_lifetime = last_ts - program_first_ts
-            identity = identities.get(proc_id)
-            process_name = identity.name if identity else f"proc_{proc_id}"
-
-            lifetime_minutes = round(lifetime / 60.0, 1)
-            evidence: dict = {
-                "proc_id": proc_id,
-                "process_name": process_name,
-                "pid": pid,
-                "script": script_label(identity.cmdline) if identity else None,
-                "last_seen": last_ts,
-                "last_rss_bytes": last_rss,
-                "last_rss_mb": round(last_rss / MiB, 1),
-                "mem_total_mb": round(mem_total / MiB, 1) if mem_total else None,
-                "lifetime_minutes": lifetime_minutes,
-                "min_lifetime_minutes": round(self.min_lifetime_s / 60.0, 1),
-                "gap_to_window_end_s": round(gap, 1),
-                "crisis_indicator": crisis["type"] if crisis else None,
-                "crisis_value": crisis["value"] if crisis else None,
-                "crisis_ts": crisis["ts"] if crisis else None,
-            }
-            label = proc_label(process_name, evidence["script"], pid)
-            if kernel_line is not None:
-                evidence["kernel_line"] = kernel_line
-                summary = (
-                    f"OOM Kill: {label} がカーネルに強制終了されました"
-                    f" (最終 RSS {evidence['last_rss_mb']:.1f} MB,"
-                    f" 生存 {lifetime_minutes}分)"
+        lifetime_minutes = round(lifetime / 60.0, 1)
+        evidence: dict = {
+            "proc_id": proc_id,
+            "process_name": process_name,
+            "pid": pid,
+            "script": script_label(identity.cmdline) if identity else None,
+            "last_seen": last_ts,
+            "last_rss_bytes": last_rss,
+            "last_rss_mb": round(last_rss / MiB, 1),
+            "mem_total_mb": round(mem_total / MiB, 1) if mem_total else None,
+            "lifetime_minutes": lifetime_minutes,
+            "min_lifetime_minutes": round(self.min_lifetime_s / 60.0, 1),
+            "gap_to_window_end_s": round(window.end_ts - last_ts, 1),
+            "crisis_indicator": crisis["type"] if crisis else None,
+            "crisis_value": crisis["value"] if crisis else None,
+            "crisis_ts": crisis["ts"] if crisis else None,
+        }
+        label = proc_label(process_name, evidence["script"], pid)
+        if kernel_line is not None:
+            evidence["kernel_line"] = kernel_line
+            summary = (
+                f"OOM Kill: {label} がカーネルに強制終了されました"
+                f" (最終 RSS {evidence['last_rss_mb']:.1f} MB,"
+                f" 生存 {lifetime_minutes}分)"
+            )
+        else:
+            program_span = ""
+            if lifetime < self.min_lifetime_s:
+                program_minutes = round(candidate.program_lifetime / 60.0, 1)
+                evidence["program_lifetime_minutes"] = program_minutes
+                program_span = (
+                    f" 同じプログラムの最初のプロセスから {program_minutes}分,"
                 )
-            else:
-                program_span = ""
-                if lifetime < self.min_lifetime_s:
-                    program_minutes = round(program_lifetime / 60.0, 1)
-                    evidence["program_lifetime_minutes"] = program_minutes
-                    program_span = (
-                        f" 同じプログラムの最初のプロセスから {program_minutes}分,"
-                    )
-                summary = (
-                    f"OOM Kill 疑い: {label} が消滅"
-                    f" (最終 RSS {evidence['last_rss_mb']:.1f} MB,"
-                    f" 生存 {lifetime_minutes}分,{program_span}"
-                    f" 危機指標: {evidence['crisis_indicator']}={evidence['crisis_value']})"
-                )
-
-            findings.append(
-                Finding(
-                    rule_id=self.rule_id,
-                    severity=Severity.WARNING,
-                    subject=process_name,
-                    summary=summary,
-                    evidence=evidence,
-                    detected_at=(first_ts, last_ts),
-                    confidence=(
-                        Confidence.MEDIUM if kernel_line is None else Confidence.HIGH
-                    ),
-                )
+            summary = (
+                f"OOM Kill 疑い: {label} が消滅"
+                f" (最終 RSS {evidence['last_rss_mb']:.1f} MB,"
+                f" 生存 {lifetime_minutes}分,{program_span}"
+                f" 危機指標: {evidence['crisis_indicator']}={evidence['crisis_value']})"
             )
 
-        if not findings:
-            return []
-
-        # --- Step 5: the kernel's own kills first, cap at max_findings ---
-        findings.sort(
-            key=lambda f: ("kernel_line" in f.evidence, f.evidence["last_rss_bytes"]),
-            reverse=True,
+        return Finding(
+            rule_id=self.rule_id,
+            severity=Severity.WARNING,
+            subject=process_name,
+            summary=summary,
+            evidence=evidence,
+            detected_at=(first_ts, last_ts),
+            confidence=Confidence.MEDIUM if kernel_line is None else Confidence.HIGH,
         )
-        findings = findings[: self.max_findings]
-
-        # --- Optional: journal probe to elevate confidence ---
-        for finding in findings:
-            if "kernel_line" not in finding.evidence:
-                self._try_elevate_confidence(finding)
-
-        return findings
 
     def _kernel_line(self, oom_lines: list, span: _ProcessSpan) -> Optional[str]:
         """The recorded kernel OOM line naming the process's PID around its end."""
@@ -436,14 +455,13 @@ class OomKillRule(Rule):
         self,
         ts: float,
         sys_rows: list,
-        sys_ts_list: list[float],
     ):
         """Return the sys_sample row closest to *ts*."""
         # Binary-search for the closest timestamp.
-        idx = bisect.bisect_left(sys_ts_list, ts)
+        idx = bisect.bisect_left(sys_rows, ts, key=itemgetter("ts"))
         if idx == 0:
             return sys_rows[0]
-        if idx >= len(sys_ts_list):
+        if idx >= len(sys_rows):
             return sys_rows[-1]
         # Compare the two neighbours.
         before = sys_rows[idx - 1]
@@ -470,7 +488,6 @@ class OomKillRule(Rule):
     def _find_crisis_indicator(
         self,
         sys_rows: list,
-        sys_ts_list: list[float],
         crisis_start: float,
         crisis_end: float,
         mem_total: int,
@@ -483,7 +500,7 @@ class OomKillRule(Rule):
         3. mem_available < 5% of mem_total
         """
         threshold_5pct = mem_total * self.mem_avail_fraction
-        first = bisect.bisect_left(sys_ts_list, crisis_start)
+        first = bisect.bisect_left(sys_rows, crisis_start, key=itemgetter("ts"))
         for row in itertools.islice(sys_rows, first, None):
             ts = row["ts"]
             if ts > crisis_end:
