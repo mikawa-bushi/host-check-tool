@@ -20,6 +20,16 @@ from procdiag.config import (
     WatchDir,
 )
 
+
+class _OldStyleSequence:
+    """Iterable through ``__getitem__`` alone, as ``iter()`` accepts."""
+
+    def __getitem__(self, index: int) -> str:
+        if index:
+            raise IndexError
+        return "A"
+
+
 # A config file may write a number or a flag as text, as procdiag 0.6 took it.
 TAKEN = [
     (SamplingConfig, "system_interval", 2, 2.0),
@@ -29,11 +39,15 @@ TAKEN = [
     (SamplingConfig, "system_interval", True, 1.0),
     (SamplingConfig, "system_interval", Decimal("1.5"), 1.5),
     (SamplingConfig, "system_interval", b"4", 4.0),
+    (SamplingConfig, "system_interval", "1_000", 1000.0),
+    (SamplingConfig, "system_interval", "1_e2", 100.0),
+    (SamplingConfig, "system_interval", "\u20282\u3000", 2.0),
     (TriggerConfig, "spike_cooldown_sec", 5.0, 5),
     (TriggerConfig, "spike_cooldown_sec", "5", 5),
     (TriggerConfig, "spike_cooldown_sec", " 5.00 ", 5),
     (TriggerConfig, "spike_cooldown_sec", Decimal("5"), 5),
     (TriggerConfig, "spike_cooldown_sec", b"5", 5),
+    (TriggerConfig, "spike_cooldown_sec", " 1_0 ", 10),
     (SamplingConfig, "cmdline_normalize", "yes", True),
     (SamplingConfig, "cmdline_normalize", "OFF", False),
     (SamplingConfig, "cmdline_normalize", 0, False),
@@ -47,6 +61,8 @@ TAKEN = [
     (RulesConfig, "overrides", {"A": {"x": "2"}}, {"A": {"x": 2.0}}),
     (RulesConfig, "overrides", {"A": {"x": math.inf}}, {"A": {"x": math.inf}}),
     (SamplingConfig, "watch_dirs", ({"path": "/x"},), [WatchDir(path="/x")]),
+    (RulesConfig, "disabled", (x for x in ["A"]), ["A"]),
+    (RulesConfig, "disabled", _OldStyleSequence(), ["A"]),
 ]
 
 
@@ -66,6 +82,11 @@ REFUSED = [
     (SamplingConfig, "system_interval", "nan"),
     (SamplingConfig, "system_interval", 10**400),
     (SamplingConfig, "system_interval", b"\xff"),
+    (SamplingConfig, "system_interval", "1__0"),
+    (SamplingConfig, "system_interval", "_10"),
+    (SamplingConfig, "system_interval", " 1_0"),
+    (SamplingConfig, "system_interval", "\x1c2"),
+    (SamplingConfig, "system_interval", "١"),
     (TriggerConfig, "spike_cooldown_sec", 5.5),
     (TriggerConfig, "spike_cooldown_sec", "5.5"),
     (TriggerConfig, "spike_cooldown_sec", "5."),
@@ -74,6 +95,9 @@ REFUSED = [
     (TriggerConfig, "spike_cooldown_sec", math.inf),
     (TriggerConfig, "spike_cooldown_sec", "x"),
     (TriggerConfig, "spike_cooldown_sec", None),
+    (TriggerConfig, "spike_cooldown_sec", "1 .0"),
+    (TriggerConfig, "spike_cooldown_sec", "5\x1c"),
+    (TriggerConfig, "spike_cooldown_sec", "５"),
     (SamplingConfig, "cmdline_normalize", 2),
     (SamplingConfig, "cmdline_normalize", 0.5),
     (SamplingConfig, "cmdline_normalize", " true"),
@@ -138,6 +162,30 @@ def test_a_watch_dir_without_a_path_is_refused():
 def test_fields_are_given_by_name_only():
     with pytest.raises(TypeError):
         WatchDir("/var/log")
+
+
+def test_self_is_an_unknown_field_like_any_other():
+    with pytest.raises(
+        ConfigError, match="^WatchDir の self: そういう項目はありません"
+    ):
+        WatchDir(path="/x", self=1)
+
+
+def test_a_field_set_later_takes_the_field_type():
+    cfg = ProcdiagConfig()
+    cfg.sampling.system_interval = 2
+    cfg.trigger.spike_cooldown_sec = "5"
+    cfg.rules.disabled = ("A",)
+    assert cfg.sampling.system_interval == 2.0
+    assert type(cfg.sampling.system_interval) is float
+    assert cfg.trigger.spike_cooldown_sec == 5
+    assert cfg.rules.disabled == ["A"]
+
+
+def test_a_misspelt_field_set_later_is_refused():
+    cfg = ProcdiagConfig()
+    with pytest.raises(ConfigError, match="^SamplingConfig の sytem_interval: "):
+        cfg.sampling.sytem_interval = 2
 
 
 def test_a_model_written_inside_another_is_kept_as_written():
@@ -207,6 +255,14 @@ def test_a_recording_keeps_the_config_as_procdiag_0_6_wrote_it():
         report=ReportConfig(hostname_label="ホスト\t1"),
     )
     assert cfg.to_json() == KEPT_JSON
+
+
+def test_a_path_that_is_not_utf8_keeps_an_unbounded_threshold_as_infinity():
+    cfg = ProcdiagConfig(
+        sampling=SamplingConfig(watch_dirs=[WatchDir(path="/v/\udc91")]),
+        rules=RulesConfig(overrides={"CPU-PERIODIC-01": {"tol_sec": math.inf}}),
+    )
+    assert '"overrides":{"CPU-PERIODIC-01":{"tol_sec":Infinity}}' in cfg.to_json()
 
 
 def test_a_path_that_is_not_utf8_is_kept_as_escapes():

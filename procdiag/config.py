@@ -22,6 +22,7 @@ import json
 import math
 import numbers
 import os
+import re
 import reprlib
 import typing
 from collections.abc import Callable, Iterable, Mapping
@@ -66,22 +67,45 @@ def _text(value: str | bytes) -> str:
     return value.decode() if isinstance(value, bytes) else value
 
 
-# Numbers and flags may also be written as text ("2.5", "yes"), as procdiag 0.6
-# took them.
+# Numbers and flags may also be written as text ("2.5", "yes"), read by the
+# rules procdiag 0.6 (pydantic) used: Unicode White_Space around it (not str.strip's
+# \x1c-\x1f), ASCII digits, and single underscores between characters.
+_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+_SPACE += "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+_FLOAT_TEXT = re.compile(
+    r"[+-]?(inf|infinity|nan|(\d+\.?\d*|\.\d+)(e[+-]?\d+)?)", re.ASCII | re.IGNORECASE
+)
+_INT_TEXT = re.compile(r"[+-]?\d+(_\d+)*", re.ASCII)
+
+
 def _float(value: Any) -> float:
     if isinstance(value, (str, bytes)):
-        return float(_text(value))
+        text = _text(value)
+        for candidate in (text.strip(_SPACE), _without_underscores(text)):
+            if _FLOAT_TEXT.fullmatch(candidate):
+                return float(candidate)
+        raise ValueError
     if isinstance(value, (numbers.Real, Decimal)):
         return float(value)
     raise TypeError
+
+
+def _without_underscores(text: str) -> str:
+    if text.startswith("_") or text.endswith("_") or "__" in text:
+        return text
+    return text.replace("_", "")
 
 
 def _int(value: Any) -> int:
     if isinstance(value, numbers.Integral):
         return int(value)
     if isinstance(value, (str, bytes)):
-        whole, dot, fraction = _text(value).strip().partition(".")
-        if dot and (not fraction or fraction.strip("0")):
+        whole, dot, fraction = _text(value).strip(_SPACE).partition(".")
+        if (
+            dot
+            and (not fraction or fraction.strip("0"))
+            or not _INT_TEXT.fullmatch(whole)
+        ):
             raise ValueError
         return int(whole)
     if isinstance(value, float) and not -(2**63) < value < 2**63:
@@ -134,12 +158,16 @@ def _convert(kind: Any, value: Any) -> Any:
         (kind,) = (k for k in typing.get_args(kind) if k is not type(None))
         return _convert(kind, value)
     if typing.get_origin(kind) is list:
-        if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(
-            value, Iterable
-        ):
-            raise ValueError(f"リストでなければなりません: {reprlib.repr(value)}")
+        try:
+            if isinstance(value, (str, bytes, bytearray, Mapping)):
+                raise TypeError
+            items = iter(value)
+        except TypeError:
+            raise ValueError(
+                f"リストでなければなりません: {reprlib.repr(value)}"
+            ) from None
         (item,) = typing.get_args(kind)
-        return _convert_each((f"[{i}]", item, x) for i, x in enumerate(value))
+        return _convert_each((f"[{i}]", item, x) for i, x in enumerate(items))
     if typing.get_origin(kind) is dict:
         if not isinstance(value, Mapping):
             raise ValueError(f"辞書でなければなりません: {reprlib.repr(value)}")
@@ -213,6 +241,10 @@ def _not_negative(message: str) -> Check:
     return check
 
 
+def _no_such_field(name: str, fields: Iterable[str]) -> tuple[str, str]:
+    return (name, f"そういう項目はありません。書ける項目: {', '.join(fields)}")
+
+
 _M = TypeVar("_M", bound="_Model")
 
 
@@ -229,24 +261,22 @@ class _Model:
     spin: a float field refuses both unless it says ``finite=False``.
     """
 
-    def __init__(self, **values: Any) -> None:
+    def __init__(self, /, **values: Any) -> None:
         fields = {f.name: f for f in dataclasses.fields(self)}
         problems = [
-            (name, f"そういう項目はありません。書ける項目: {', '.join(fields)}")
-            for name in values
-            if name not in fields
+            _no_such_field(name, fields) for name in values if name not in fields
         ]
         for name, field in fields.items():
             if name not in values:
                 if field.default is not dataclasses.MISSING:
-                    setattr(self, name, field.default)
+                    object.__setattr__(self, name, field.default)
                 elif field.default_factory is not dataclasses.MISSING:
-                    setattr(self, name, field.default_factory())
+                    object.__setattr__(self, name, field.default_factory())
                 else:
                     problems.append((name, "必須の項目です"))
                 continue
             try:
-                setattr(self, name, self._checked(name, field, values[name]))
+                object.__setattr__(self, name, self._checked(name, field, values[name]))
             except ValueError as e:
                 problems += _within(name, e)
         if problems:
@@ -261,6 +291,22 @@ class _Model:
         if finite_only and isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{name} は有限の数でなければなりません: {value}")
         return value
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """A field set after the model is built (``config.sampling.x = 2`` in a
+        config file) takes the field's type, as the JSON in a recording did in
+        procdiag 0.6 (a value of another kind is kept as given); the checks are not
+        run again.  A misspelt name is an error, not a new attribute that nothing
+        reads."""
+        if not name.startswith("_"):
+            fields = [f.name for f in dataclasses.fields(self)]
+            if name not in fields:
+                raise ConfigError([_no_such_field(name, fields)], type(self).__name__)
+            try:
+                value = _convert(_hints(type(self))[name], value)
+            except ValueError:
+                pass  # kept as given, as 0.6 kept it
+        object.__setattr__(self, name, value)
 
     def __post_init__(self) -> None:
         """Run once every field is set; a model that adjusts fields together does it here."""
@@ -280,23 +326,37 @@ class _Model:
         different settings.  A path from the host that is not UTF-8 (a watch dir
         named in Shift_JIS) carries lone surrogates that UTF-8 cannot encode; the
         text then writes everything outside ASCII as ``\\uXXXX`` escapes, which
-        read back as the same text.
+        read back as the same text, and inf as ``Infinity`` (0.6 did both).
         """
         data = _plain(self)
         text = _json(data)
         try:
             text.encode()
         except UnicodeEncodeError:
-            text = json.dumps(data, separators=(",", ":"))
+            text = json.dumps(data, separators=(",", ":"), default=_as_text)
         return text
+
+
+def _as_text(value: Any) -> str:
+    """A value a config file set after building the model, in no JSON type."""
+    return value.decode(errors="replace") if isinstance(value, bytes) else str(value)
 
 
 def _json(value: Any) -> str:
     if isinstance(value, dict):
-        return "{" + ",".join(f"{_json(k)}:{_json(v)}" for k, v in value.items()) + "}"
+        return (
+            "{"
+            + ",".join(
+                f"{_json(k if isinstance(k, str) else _as_text(k))}:{_json(v)}"
+                for k, v in value.items()
+            )
+            + "}"
+        )
     if isinstance(value, list):
         return "[" + ",".join(_json(v) for v in value) + "]"
     if isinstance(value, float):
+        if not math.isfinite(value):
+            return "null"
         # 0.00001 and 1e-6, where repr() gives 1e-05 and 1e-06.
         text = repr(value)
         digits, _, power = text.partition("e")
@@ -305,21 +365,19 @@ def _json(value: Any) -> str:
         if int(power) == -5:
             return "-" * (value < 0) + "0.0000" + digits.lstrip("-").replace(".", "")
         return f"{digits}e{int(power):+d}"
-    return json.dumps(value, ensure_ascii=False)
+    return json.dumps(value, ensure_ascii=False, default=_as_text)
 
 
 def _plain(value: Any) -> Any:
-    """*value* as dicts, lists and plain values; NaN and inf become ``None``."""
+    """*value* as dicts, lists and plain values."""
     if isinstance(value, _Model):
         return {
             f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)
         }
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
     if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items()}
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
     return value
 
 
