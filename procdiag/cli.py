@@ -39,7 +39,6 @@ if TYPE_CHECKING:
     from .config import ProcdiagConfig
     from .core import Diagnosis
     from .report import ChartData
-    from .storage import Storage
 
 # ---------------------------------------------------------------------------
 # Shared command helpers
@@ -350,40 +349,6 @@ def _parse_period(
     return start, end
 
 
-def _local_minute(ts: float) -> str:
-    from datetime import datetime
-
-    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
-
-
-def _period_notes(store: "Storage", diag: Diagnosis, *, chosen: bool) -> list[str]:
-    """Say what the diagnosed period leaves out, for the quality notes."""
-    from .compare import partial_raw_rules, raw_hours_in
-
-    window = diag.window
-    if window is None:
-        return []
-    notes = []
-    hours = window.observed_hours
-    recorded = store.system_bounds()
-    if not chosen and recorded and recorded[0] < window.start_ts - 60:
-        notes.append(
-            f"記録は {_local_minute(recorded[0])} からありますが、診断したのは"
-            f"生データの残る {_local_minute(window.start_ts)} 以降の"
-            f" {hours:.1f} 時間です。それより前も診断するには --since を"
-            "指定してください (期間が長いほど時間とメモリを使います)。"
-        )
-    raw_hours = raw_hours_in(store, window)
-    raw_rules = partial_raw_rules(diag, window, raw_hours)
-    if raw_rules:
-        notes.append(
-            f"期間 {hours:.1f} 時間のうち生データがあるのは"
-            f" {raw_hours:.1f} 時間です。{', '.join(raw_rules)} は"
-            "生データのある範囲だけで評価しました。"
-        )
-    return notes
-
-
 def _diagnose(
     cfg: ProcdiagConfig,
     db: str,
@@ -404,7 +369,9 @@ def _diagnose(
     hostname are only needed for HTML output, so they are read (inside the
     open connection) only when *with_charts* is set and are ``None`` otherwise.
     """
+    from .compare import period_notes
     from .core import Diagnosis, Window
+    from .core.util import local_minute
     from .diagnosis import Engine
     from .report import build_charts
     from .storage import Storage
@@ -419,8 +386,8 @@ def _diagnose(
             if bounds is None:
                 recorded = store.system_bounds()
                 where = (
-                    f"記録があるのは {_local_minute(recorded[0])} 〜"
-                    f" {_local_minute(recorded[1])} です。"
+                    f"記録があるのは {local_minute(recorded[0])} 〜"
+                    f" {local_minute(recorded[1])} です。"
                     if recorded
                     else "DB に記録がありません。"
                 )
@@ -432,7 +399,7 @@ def _diagnose(
         diag = Engine(cfg, verbose=verbose).run(
             store, only=only, skip=skip, window=window
         )
-        diag.quality.notes.extend(_period_notes(store, diag, chosen=chosen))
+        diag.quality.notes.extend(period_notes(store, diag, chosen=chosen))
         notice = cfg.db_path_notice() if db == cfg.db_path else None
         if notice:
             diag.quality.notes.insert(0, notice)

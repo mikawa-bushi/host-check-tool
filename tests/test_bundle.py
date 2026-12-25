@@ -109,3 +109,17 @@ def test_the_bundled_report_covers_the_diagnosed_period_only(tmp_path, monkeypat
         tar.extractall(tmp_path / "x", filter="data")
     html = (tmp_path / "x" / "b" / "report.html").read_text(encoding="utf-8")
     assert len(re.findall(r"<tr class='spike-table'>", html)) == 1
+
+
+def test_the_bundled_report_says_that_older_records_exist(tmp_path, monkeypatch):
+    from test_report_output import _long_recording
+
+    monkeypatch.chdir(tmp_path)
+    db = _long_recording(tmp_path)
+    out = tmp_path / "b.tar.gz"
+    create_bundle(ProcdiagConfig(db_path=str(db)), out=out, snapshot_sample_sec=0.05)
+    with tarfile.open(out) as tar:
+        report = tar.extractfile("b/report.json").read().decode()
+        page = tar.extractfile("b/report.html").read().decode()
+    assert "それより前も診断するには --since" in report
+    assert "それより前も診断するには --since" in page
