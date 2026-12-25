@@ -1,11 +1,11 @@
 """Crash diagnostic rules.
 
-- **OOM-KILL-01**: Detect OOM-killed processes from the kernel's OOM lines
-  recorded in ``kernel_events``, or by correlating process disappearance with
-  memory crisis indicators in ``sys_samples``.  The rule operates entirely on
+- **OOM-KILL-01**: Report the processes the kernel's OOM lines in
+  ``kernel_events`` name as killed, and suspect a program that disappeared
+  during a memory crisis in ``sys_samples``.  The rule operates entirely on
   the recorded DB so it works offline without any privilege escalation.  An
-  optional ``journalctl`` probe can elevate confidence to HIGH when an
-  OOM-kill log line matching the process name or PID is found.
+  optional ``journalctl`` probe can elevate a suspicion to HIGH when an
+  OOM-kill log line naming the PID is found.
 - **UNCLEAN-SHUTDOWN-01**: Recording sessions that ended without a clean stop
   and were followed by a new boot (power loss, panic, hard reset).
 - **SERVICE-RESTART-01**: systemd services in a crash/restart loop or failed.
@@ -13,37 +13,38 @@
 
 OOM-KILL-01 design:
 
-1. Identify processes whose last sample is significantly before the window
-   end (> ``gap_threshold_s`` seconds) — the process disappeared while
-   recording continued, distinguishing it from machine-wide stops.  A recorded
-   kernel OOM line naming the PID (``kernel_events``) makes it a finding with
-   HIGH confidence, also for a victim that its supervisor started again (same
-   program, new PID); steps 2-4 apply only without one.  Without that line a
-   program is judged as a whole, by its last process: a program that still
-   runs, or whose process was replaced by another, has not lost a process to
-   the OOM killer for all the samples can tell (a pool recycling its workers,
-   a service restarted on purpose).
-2. Exclude short-lived processes, which are expected to exit.  A recorded
-   kernel line needs no lifetime.  Without one the *program* must have been
-   recorded for at least ``min_lifetime_s`` seconds, from its first process to
-   the end of its last: a service restarted by hand whose new process dies
-   after 3 minutes, or a crash loop whose last process dies, is not a
-   short-lived helper.  The finding shows the last process's own lifetime and,
-   when only the program's passed, the program's.
-3. Correlate with a memory-crisis window: if ``sys_samples`` in
-   ``[last_ts - 180s, last_ts + 60s]`` contains any row where
-   ``psi_mem_full10 >= 1.0`` OR ``swap_out > 0`` OR
-   ``mem_available < 5% of mem_total``, the process is flagged.
-4. Exclude trivial consumers: the RSS of the last sample must be >= 1% of
-   estimated total memory (``mem_used + mem_available`` from the nearest
-   sys_sample).  This estimation is documented as approximate in the method
-   body.
-5. All four conditions met → Finding(WARNING, MEDIUM, subject=process name).
-6. Each kernel-confirmed kill is a finding of its own; a program is at most
-   one more.  Cap at 5: kernel-confirmed first, then by last RSS descending.
-7. Optional journal probe: calls ``_read_oom_journal`` (monkeypatchable),
-   searches for process name / PID in OOM-kill log lines, elevates
-   confidence to HIGH.
+1. A recorded kernel line that names a victim is proof: each kill is a finding
+   of its own with HIGH confidence, whatever the process samples hold.  The
+   samples add what the line lacks (the script, how long it ran, the RSS) when
+   the last scan before the kill has the PID.  Without one, the finding has the
+   line's own name, PID and RSS: a process that started and died between two
+   scans, or a recorder that was stopped or stalled.
+2. Without a kernel line a program is judged as a whole, by its last process: a
+   program that still runs, or whose process was replaced by another, has not
+   lost a process to the OOM killer for all the samples can tell (a pool
+   recycling its workers, a service restarted on purpose).  It is suspected
+   (MEDIUM) when all of these hold:
+
+   a. It vanished: a later scan of the same unbroken stretch of recording lacks
+      it, and that stretch went on for more than ``gap_threshold_s``.  Programs
+      that ran until the recorder stopped, the host shut down or the recording
+      ended have not vanished.
+   b. It was recorded for at least ``min_lifetime_s`` seconds, from its first
+      process to the end of its last: a service restarted by hand whose new
+      process dies after 3 minutes, or a crash loop whose last process dies, is
+      not a short-lived helper.  The finding shows the last process's own
+      lifetime and, when only the program's passed, the program's.
+   c. ``sys_samples`` in ``[last_ts - 180s, last_ts + 60s]`` show a crisis:
+      ``psi_mem_full10 >= 1.0``, 1 MiB swapped out in all, or
+      ``mem_available < 5% of mem_total``.
+   d. The RSS of its last sample is >= 1% of estimated total memory
+      (``mem_used + mem_available`` from the nearest sys_sample).
+3. ``max_findings`` in all: the kernel's kills first, the largest of each program
+   before the second of any, so a crash loop does not hide another victim; then
+   the suspicions by last RSS.  The first finding says how many kills were left
+   out.
+4. Optional journal probe: calls ``_read_oom_journal`` (monkeypatchable) and
+   elevates a suspicion to HIGH when an OOM-kill log line names its PID.
 
 Design doc reference: procdiag_extension_proposal.md EXT-01 / OOM-KILL-01.
 """
@@ -52,7 +53,7 @@ from __future__ import annotations
 
 import bisect
 import itertools
-import re
+from collections import Counter
 from operator import itemgetter
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -88,16 +89,6 @@ def _read_oom_journal(since: float, until: float) -> list[str]:
     return [e.message for e in events or [] if e.kind == "oom"]
 
 
-# The victim's PID in a kernel OOM line: "Killed process 1234 (name)" or, from
-# Linux 4.19, "oom-kill:...,task=name,pid=1234,...".
-_OOM_LINE_PID = re.compile(r"Killed process (\d+)|\bpid=(\d+)")
-
-
-def _oom_line_pid(line: str) -> Optional[int]:
-    m = _OOM_LINE_PID.search(line)
-    return int(m.group(1) or m.group(2)) if m else None
-
-
 # ---------------------------------------------------------------------------
 # OOM-KILL-01 Rule
 # ---------------------------------------------------------------------------
@@ -112,28 +103,89 @@ class _ProcessSpan(NamedTuple):
     last_ts: float
 
 
-class _Candidate(NamedTuple):
-    """A process that disappeared as one killed for memory would.
+class _Kill(NamedTuple):
+    """A kill the kernel recorded, from the one or two lines it logs for it."""
 
-    ``program_lifetime`` runs from the first sample of its program.  Without a
-    ``kernel_line`` it always has a ``mem_total`` and a ``crisis``.
+    ts: float
+    victim: kernlog.OomVictim
+    line: str
+
+
+class _Suspect(NamedTuple):
+    """A program that disappeared as one killed for memory would.
+
+    ``span`` is its last process; ``program_lifetime`` runs from the first
+    sample of the program.
     """
 
     span: _ProcessSpan
     program_lifetime: float
-    kernel_line: Optional[str]
-    mem_total: Optional[int]
-    crisis: Optional[dict]
+    mem_total: int
+    crisis: dict
 
 
-def _process_spans(store: "Storage", window: Window) -> list[_ProcessSpan]:
-    """Every process sampled in *window*, ordered by ``(proc_id, pid)``.
+class _Scans(NamedTuple):
+    """What the process scans of the window saw."""
+
+    spans: dict[tuple[int, int], _ProcessSpan]  # by (proc_id, pid)
+    times: list[float]  # of every scan
+    # (last system sample, start of what follows) of each interruption: a hole in
+    # the recording, or a new recording session after a shorter one.
+    breaks: list[tuple[float, float]]
+
+    def unbroken_until(self, ts: float, end: float) -> float:
+        """Where the stretch of recording that *ts* is in ends, at most *end*."""
+        return min((stop for stop, resumed in self.breaks if resumed > ts), default=end)
+
+    def next_after(self, ts: float) -> Optional[float]:
+        i = bisect.bisect_right(self.times, ts)
+        return self.times[i] if i < len(self.times) else None
+
+
+# The kernel logs up to two lines for a kill, and journald may stamp them late
+# while memory is short.  A PID is not used again this soon.
+_SAME_KILL_SECONDS = 60.0
+
+
+def _recorded_kills(store: "Storage", window: Window) -> list[_Kill]:
+    """Every kill the recorded kernel lines name, oldest first."""
+    if not store.has_table("kernel_events"):
+        return []
+    kills: list[_Kill] = []
+    latest: dict[int, int] = {}  # PID -> index of its last kill
+    for row in store.rows(
+        "kernel_events",
+        since=window.start_ts,
+        until=store.events_end(window.end_ts),
+        where="kind = 'oom'",
+    ):
+        victim = kernlog.oom_victim(row["message"])
+        if victim is None:
+            continue
+        i = latest.get(victim.pid)
+        if i is None or row["ts"] - kills[i].ts > _SAME_KILL_SECONDS:
+            latest[victim.pid] = len(kills)
+            kills.append(_Kill(row["ts"], victim, row["message"]))
+            continue
+        first = kills[i].victim
+        victim = victim._replace(
+            rss=victim.rss or first.rss,
+            cgroup_limit=victim.cgroup_limit or first.cgroup_limit,
+            cgroup=victim.cgroup or first.cgroup,
+        )
+        kills[i] = _Kill(kills[i].ts, victim, row["message"])
+    return kills
+
+
+def _scans(store: "Storage", window: Window, sys_rows: list) -> _Scans:
+    """Every process sampled in *window*, and when the scans were.
 
     ``GROUP BY proc_id, pid`` would sort every sample of the window.  Grouped
     by ``ts``, the order of the primary key, nothing is sorted.
     """
-    spans: dict[str, list[float]] = {}  # "proc_id pid" -> [first ts, last ts]
-    listed, running, seen_ts = None, set(), 0.0
+    seen: dict[str, list[float]] = {}  # "proc_id pid" -> [first ts, last ts]
+    times: list[float] = []
+    listed, running = None, set()
     for ts, now_listed in store.conn.execute(
         "SELECT ts, group_concat(proc_id || ' ' || pid) FROM proc_samples "
         "WHERE ts >= ? AND ts <= ? GROUP BY ts ORDER BY ts",
@@ -142,17 +194,23 @@ def _process_spans(store: "Storage", window: Window) -> list[_ProcessSpan]:
         if now_listed != listed:
             now_running = set(now_listed.split(","))
             for process in running - now_running:
-                spans[process][1] = seen_ts
+                seen[process][1] = times[-1]
             for process in now_running - running:
-                spans.setdefault(process, [ts, ts])
+                seen.setdefault(process, [ts, ts])
             listed, running = now_listed, now_running
-        seen_ts = ts
+        times.append(ts)
     for process in running:
-        spans[process][1] = seen_ts
-    return sorted(
+        seen[process][1] = times[-1]
+    spans = [
         _ProcessSpan(*map(int, process.split()), first_ts, last_ts)
-        for process, (first_ts, last_ts) in spans.items()
-    )
+        for process, (first_ts, last_ts) in seen.items()
+    ]
+    breaks = list(window.holes)
+    for session in store.sessions():
+        i = bisect.bisect_left(sys_rows, session["started_ts"], key=itemgetter("ts"))
+        if 0 < i < len(sys_rows):
+            breaks.append((sys_rows[i - 1]["ts"], session["started_ts"]))
+    return _Scans({(s.proc_id, s.pid): s for s in sorted(spans)}, times, breaks)
 
 
 def _last_rss(
@@ -191,19 +249,17 @@ def _last_rss(
 
 @register
 class OomKillRule(Rule):
-    """Detect OOM-killed processes from the kernel's line or a memory crisis.
+    """Report the kernel's recorded OOM kills and suspect unrecorded ones.
 
-    Queries ``proc_samples`` to find processes whose last recorded sample is
-    significantly earlier than the window end (indicating the process exited
-    while recording continued).  A recorded kernel OOM line naming the PID
-    confirms the kill; without one, the program must have no process left,
-    must have been recorded for ``min_lifetime_s`` and ``sys_samples`` must show
-    memory-crisis indicators in a window around the disappearance of its last
-    process.
+    A recorded kernel OOM line naming a victim is a finding by itself, with
+    what the process samples add to it.  Without one, the program must have
+    vanished while the recording went on, have no process left, have been
+    recorded for ``min_lifetime_s``, and ``sys_samples`` must show
+    memory-crisis indicators around the disappearance of its last process.
 
     An optional ``journalctl`` probe (``_read_oom_journal``) can elevate
-    confidence from MEDIUM to HIGH when a matching OOM-kill log line is found.
-    The probe is silent when journalctl is unavailable.
+    such a suspicion from MEDIUM to HIGH when an OOM-kill log line names its
+    PID.  The probe is silent when journalctl is unavailable.
 
     Note on mem_total approximation: total physical memory is estimated as
     ``mem_used + mem_available`` from the nearest ``sys_sample``.  This
@@ -220,11 +276,12 @@ class OomKillRule(Rule):
     requires_rows = ("proc_samples", "sys_samples")
     what = (
         "記録したカーネルログの OOM の行 (Killed process <PID> / pid=<PID>) が"
-        "消えたプロセスの PID を名指ししていれば、再起動されていても OOM kill とする。"
+        "名指ししたプロセスは、プロセスの記録に無くても、再起動されていても、すべて OOM kill とする。"
         "その行が無いときはプログラムごとに見て、プロセスが 1 つも残っておらず、"
         "プログラムが最初の記録から 10 分以上動いていれば (最後のプロセスが 10 分に"
         "満たなくても)、最後のプロセスの消滅タイミングと sys_samples のメモリ危機指標"
-        "(psi_mem_full10 / swap_out / mem_available 急減)の相関で OOM kill を検出する"
+        "(psi_mem_full10 / 1 MiB 以上の swap_out / mem_available 急減)の相関で"
+        "OOM kill を検出する。記録が止まるまで動いていたプログラムは、消えたとは見ない"
     )
     why = (
         "OOM Killer はカーネルが物理メモリを使い果たしたときに起動し、"
@@ -239,8 +296,8 @@ class OomKillRule(Rule):
         "cat /proc/sys/vm/overcommit_memory",
     ]
 
-    # Gap (seconds) between last proc_sample and window end that indicates the
-    # process disappeared while recording continued (not a machine-wide stop).
+    # How long (seconds) the recording must have gone on after the last
+    # proc_sample: programs that end in a shutdown go just before the recorder.
     gap_threshold_s: float = 60.0
     # Minimum lifetime (seconds) a process must have been recorded before we
     # consider it a candidate.  Excludes short-lived helper processes.
@@ -253,48 +310,17 @@ class OomKillRule(Rule):
     crisis_window_after_s: float = 60.0
     # PSI full-stall threshold that signals a memory crisis.
     psi_mem_full_threshold: float = 1.0
+    # Swap-out in the correlation window that signals one (a stray page is not).
+    min_swap_out_bytes: int = MiB
     # mem_available fraction below which the system is considered in a
     # low-memory crisis.
     mem_avail_fraction: float = 0.05
-    # Maximum number of findings to emit (sorted by last_rss descending).
+    # Maximum number of findings to emit: recorded kills, then suspicions.
     max_findings: int = 5
     positive_tunables = ("max_findings",)
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run OOM-KILL-01 against the observation window."""
-        candidates = self._candidates(store, window)
-        identities = store.proc_identities()
-        last_rss_of = _last_rss(store, [c.span for c in candidates])
-        findings: list[Finding] = []
-        for candidate in candidates:
-            span = candidate.span
-            last_rss = last_rss_of.get((span.proc_id, span.pid), 0)
-            # --- Condition 4: process was a significant memory consumer ---
-            if (
-                candidate.kernel_line is None
-                and last_rss < candidate.mem_total * self.min_rss_fraction
-            ):
-                continue
-            findings.append(
-                self._finding(candidate, last_rss, identities.get(span.proc_id), window)
-            )
-
-        # --- The kernel's own kills first, cap at max_findings ---
-        findings.sort(
-            key=lambda f: ("kernel_line" in f.evidence, f.evidence["last_rss_bytes"]),
-            reverse=True,
-        )
-        findings = findings[: self.max_findings]
-
-        # --- Optional: journal probe to elevate confidence ---
-        for finding in findings:
-            if "kernel_line" not in finding.evidence:
-                self._try_elevate_confidence(finding)
-
-        return findings
-
-    def _candidates(self, store: "Storage", window: Window) -> list[_Candidate]:
-        """The processes that may have been killed, whatever their size."""
         sys_rows = store.rows(
             "sys_samples",
             since=window.start_ts,
@@ -302,149 +328,271 @@ class OomKillRule(Rule):
         )
         if not sys_rows:
             return []
-
-        oom_lines = (
-            store.rows(
-                "kernel_events",
-                since=window.start_ts - self.crisis_window_before_s,
-                until=window.end_ts + self.crisis_window_after_s,
-                where="kind = 'oom'",
-            )
-            if store.has_table("kernel_events")
-            else []
-        )
+        kills = _recorded_kills(store, window)
         # Reading every process sample is the expensive part, and only a crisis
         # or a kernel line can make one of them a finding.
         largest_total = max(self._estimate_mem_total(row) or 0 for row in sys_rows)
-        if not oom_lines and not self._find_crisis_indicator(
+        if not kills and not self._find_crisis_indicator(
             sys_rows, window.start_ts, window.end_ts, largest_total
         ):
             return []
 
-        # The kernel's line names the process it killed, also one its supervisor
-        # started again.  Without it, a program is judged by its last process:
-        # one that was replaced by another of its program was not, for all we
-        # know, killed.  The program's span from its first process, not that
+        scans = _scans(store, window, sys_rows)
+        identities = store.proc_identities()
+        shown = self._most_telling(kills)
+        findings = [
+            self._kill_finding(store, kill, scans, sys_rows, identities, window)
+            for kill in shown
+        ]
+        if len(kills) > len(shown):
+            omitted = len(kills) - len(shown)
+            findings[0].evidence["kills_not_shown"] = omitted
+            findings[0].summary += f"。カーネルはほかに {omitted} 件の強制終了を記録"
+
+        suspects = self._suspects(scans, kills, sys_rows, window)
+        last_rss = _last_rss(store, [s.span for s in suspects])
+        suspicions = []
+        for suspect in suspects:
+            rss = last_rss.get((suspect.span.proc_id, suspect.span.pid), 0)
+            # --- Condition d: process was a significant memory consumer ---
+            if rss >= suspect.mem_total * self.min_rss_fraction:
+                identity = identities.get(suspect.span.proc_id)
+                suspicions.append(self._suspicion(suspect, rss, identity, window))
+        suspicions.sort(key=lambda f: f.evidence["last_rss_bytes"], reverse=True)
+        suspicions = suspicions[: self.max_findings - len(findings)]
+        for finding in suspicions:
+            self._try_elevate_confidence(finding)
+        return findings + suspicions
+
+    def _most_telling(self, kills: list[_Kill]) -> list[_Kill]:
+        """At most ``max_findings`` of *kills*, the largest of each program first."""
+        nth: Counter = Counter()
+        ranked = []
+        for kill in sorted(kills, key=lambda k: (k.victim.rss, k.ts), reverse=True):
+            program = (kill.victim.name, kill.victim.cgroup)
+            ranked.append((nth[program], kill))
+            nth[program] += 1
+        ranked.sort(key=itemgetter(0))
+        return [kill for _, kill in ranked[: self.max_findings]]
+
+    def _suspects(
+        self, scans: _Scans, kills: list[_Kill], sys_rows: list, window: Window
+    ) -> list[_Suspect]:
+        """The programs that may have been killed unrecorded, whatever their size."""
+        killed_at: dict[int, list[float]] = {}
+        for kill in kills:
+            killed_at.setdefault(kill.victim.pid, []).append(kill.ts)
+
+        # A process that was replaced by another of its program was not, for all
+        # we know, killed.  The program's span from its first process, not that
         # process's own lifetime, tells a short-lived helper from a service.
         by_program: dict[int, list[_ProcessSpan]] = {}
-        for span in _process_spans(store, window):
+        for span in scans.spans.values():
             by_program.setdefault(span.proc_id, []).append(span)
-        candidates: list[_Candidate] = []
+        suspects: list[_Suspect] = []
         for processes in by_program.values():
-            last = max(processes, key=lambda span: span.last_ts)
-            program_first_ts = min(span.first_ts for span in processes)
-            for span in processes:
-                kernel_line = self._kernel_line(oom_lines, span)
-                if kernel_line is None and span is not last:
-                    continue
+            span = max(processes, key=lambda span: span.last_ts)
+            last_ts = span.last_ts
 
-                # --- Condition 1: recording continued after it disappeared ---
-                if window.end_ts - span.last_ts <= self.gap_threshold_s:
-                    continue
+            # --- Condition a: recording continued after it disappeared ---
+            missed_at = scans.next_after(last_ts)
+            recorded_until = scans.unbroken_until(last_ts, window.end_ts)
+            if (
+                missed_at is None
+                or missed_at > recorded_until
+                or recorded_until - last_ts <= self.gap_threshold_s
+            ):
+                continue
 
-                # --- Condition 2: not a short-lived helper ---
-                program_lifetime = span.last_ts - program_first_ts
-                if kernel_line is None and program_lifetime < self.min_lifetime_s:
-                    continue
+            # --- The kernel's line already made it a finding ---
+            until = max(missed_at, last_ts + self.crisis_window_after_s)
+            if any(span.first_ts <= ts <= until for ts in killed_at.get(span.pid, ())):
+                continue
 
-                # --- Condition 3: memory crisis correlated with disappearance ---
-                mem_total = self._estimate_mem_total(
-                    self._nearest_sys_sample(span.last_ts, sys_rows)
-                )
-                crisis = (
-                    self._find_crisis_indicator(
-                        sys_rows,
-                        span.last_ts - self.crisis_window_before_s,
-                        span.last_ts + self.crisis_window_after_s,
-                        mem_total,
-                    )
-                    if mem_total
-                    else None
-                )
-                if kernel_line is None and crisis is None:
-                    continue
-                candidates.append(
-                    _Candidate(span, program_lifetime, kernel_line, mem_total, crisis)
-                )
-        return candidates
+            # --- Condition b: not a short-lived helper ---
+            program_lifetime = last_ts - min(span.first_ts for span in processes)
+            if program_lifetime < self.min_lifetime_s:
+                continue
 
-    def _finding(
+            # --- Condition c: memory crisis correlated with disappearance ---
+            mem_total, crisis = self._memory_around(last_ts, sys_rows)
+            if mem_total and crisis:
+                suspects.append(_Suspect(span, program_lifetime, mem_total, crisis))
+        return suspects
+
+    def _kill_finding(
         self,
-        candidate: _Candidate,
+        store: "Storage",
+        kill: _Kill,
+        scans: _Scans,
+        sys_rows: list,
+        identities: dict[int, "ProcIdentity"],
+        window: Window,
+    ) -> Finding:
+        victim = kill.victim
+        span, rss = self._victims_sample(store, kill, scans, window)
+        identity = identities.get(span.proc_id) if span else None
+        mem_total, crisis = self._memory_around(kill.ts, sys_rows)
+        evidence = self._evidence(
+            identity.name if identity else victim.name,
+            victim.pid,
+            span,
+            identity,
+            rss or victim.rss,
+            mem_total,
+            # A cgroup at its limit says nothing about the memory of the host.
+            None if victim.cgroup_limit else crisis,
+            window,
+        )
+        evidence["killed_at"] = kill.ts
+        evidence["kernel_line"] = kill.line
+        evidence["cgroup_limit"] = victim.cgroup_limit
+        evidence["cgroup"] = victim.cgroup
+
+        cause = ""
+        if victim.cgroup_limit:
+            cgroup = (victim.cgroup or "").rsplit("/", 1)[-1]
+            cause = f"{cgroup or 'コンテナやサービス'} のメモリ上限 (cgroup) のため、"
+        size = evidence["last_rss_mb"]
+        return Finding(
+            rule_id=self.rule_id,
+            severity=Severity.WARNING,
+            subject=evidence["process_name"],
+            summary=(
+                f"OOM Kill: {self._label(evidence)} が{cause}"
+                "カーネルに強制終了されました"
+                f" (最終 RSS {f'{size:.1f} MB' if size else '不明'}, "
+                + (
+                    f"生存 {evidence['lifetime_minutes']}分)"
+                    if span
+                    else "プロセスの記録なし)"
+                )
+            ),
+            evidence=evidence,
+            detected_at=(span.first_ts if span else kill.ts, kill.ts),
+            confidence=Confidence.HIGH,
+        )
+
+    def _suspicion(
+        self,
+        suspect: _Suspect,
         last_rss: int,
         identity: Optional["ProcIdentity"],
         window: Window,
     ) -> Finding:
-        proc_id, pid, first_ts, last_ts = candidate.span
-        kernel_line = candidate.kernel_line
-        mem_total = candidate.mem_total
-        crisis = candidate.crisis
-        lifetime = last_ts - first_ts
-        process_name = identity.name if identity else f"proc_{proc_id}"
+        span = suspect.span
+        name = identity.name if identity else f"proc_{span.proc_id}"
+        evidence = self._evidence(
+            name,
+            span.pid,
+            span,
+            identity,
+            last_rss,
+            suspect.mem_total,
+            suspect.crisis,
+            window,
+        )
+        program_span = ""
+        if span.last_ts - span.first_ts < self.min_lifetime_s:
+            program_minutes = round(suspect.program_lifetime / 60.0, 1)
+            evidence["program_lifetime_minutes"] = program_minutes
+            program_span = f" 同じプログラムの最初のプロセスから {program_minutes}分,"
+        return Finding(
+            rule_id=self.rule_id,
+            severity=Severity.WARNING,
+            subject=name,
+            summary=(
+                f"OOM Kill 疑い: {self._label(evidence)} が消滅"
+                f" (最終 RSS {evidence['last_rss_mb']:.1f} MB,"
+                f" 生存 {evidence['lifetime_minutes']}分,{program_span}"
+                f" 危機指標: {evidence['crisis_indicator']}={evidence['crisis_value']})"
+            ),
+            evidence=evidence,
+            detected_at=(span.first_ts, span.last_ts),
+            confidence=Confidence.MEDIUM,
+        )
 
-        lifetime_minutes = round(lifetime / 60.0, 1)
-        evidence: dict = {
-            "proc_id": proc_id,
-            "process_name": process_name,
+    @staticmethod
+    def _label(evidence: dict) -> str:
+        return proc_label(evidence["process_name"], evidence["script"], evidence["pid"])
+
+    def _evidence(
+        self,
+        name: str,
+        pid: int,
+        span: Optional[_ProcessSpan],
+        identity: Optional["ProcIdentity"],
+        rss: int,
+        mem_total: Optional[int],
+        crisis: Optional[dict],
+        window: Window,
+    ) -> dict:
+        """What both kinds of finding hold; None for what no sample tells."""
+        return {
+            "proc_id": span.proc_id if span else None,
+            "process_name": name,
             "pid": pid,
             "script": script_label(identity.cmdline) if identity else None,
-            "last_seen": last_ts,
-            "last_rss_bytes": last_rss,
-            "last_rss_mb": round(last_rss / MiB, 1),
+            "last_seen": span.last_ts if span else None,
+            "last_rss_bytes": rss,
+            "last_rss_mb": round(rss / MiB, 1),
             "mem_total_mb": round(mem_total / MiB, 1) if mem_total else None,
-            "lifetime_minutes": lifetime_minutes,
+            "lifetime_minutes": (
+                round((span.last_ts - span.first_ts) / 60.0, 1) if span else None
+            ),
             "min_lifetime_minutes": round(self.min_lifetime_s / 60.0, 1),
-            "gap_to_window_end_s": round(window.end_ts - last_ts, 1),
+            "gap_to_window_end_s": (
+                round(window.end_ts - span.last_ts, 1) if span else None
+            ),
             "crisis_indicator": crisis["type"] if crisis else None,
             "crisis_value": crisis["value"] if crisis else None,
             "crisis_ts": crisis["ts"] if crisis else None,
         }
-        label = proc_label(process_name, evidence["script"], pid)
-        if kernel_line is not None:
-            evidence["kernel_line"] = kernel_line
-            summary = (
-                f"OOM Kill: {label} がカーネルに強制終了されました"
-                f" (最終 RSS {evidence['last_rss_mb']:.1f} MB,"
-                f" 生存 {lifetime_minutes}分)"
-            )
-        else:
-            program_span = ""
-            if lifetime < self.min_lifetime_s:
-                program_minutes = round(candidate.program_lifetime / 60.0, 1)
-                evidence["program_lifetime_minutes"] = program_minutes
-                program_span = (
-                    f" 同じプログラムの最初のプロセスから {program_minutes}分,"
-                )
-            summary = (
-                f"OOM Kill 疑い: {label} が消滅"
-                f" (最終 RSS {evidence['last_rss_mb']:.1f} MB,"
-                f" 生存 {lifetime_minutes}分,{program_span}"
-                f" 危機指標: {evidence['crisis_indicator']}={evidence['crisis_value']})"
-            )
 
-        return Finding(
-            rule_id=self.rule_id,
-            severity=Severity.WARNING,
-            subject=process_name,
-            summary=summary,
-            evidence=evidence,
-            detected_at=(first_ts, last_ts),
-            confidence=Confidence.MEDIUM if kernel_line is None else Confidence.HIGH,
-        )
+    def _victims_sample(
+        self, store: "Storage", kill: _Kill, scans: _Scans, window: Window
+    ) -> tuple[Optional[_ProcessSpan], int]:
+        """The killed process up to its last sample before the kill, and its RSS.
 
-    def _kernel_line(self, oom_lines: list, span: _ProcessSpan) -> Optional[str]:
-        """The recorded kernel OOM line naming the process's PID around its end."""
-        last_ts = span.last_ts
-        return next(
+        The scan just before the kill has it.  The line may be stamped late, so
+        any scan of ``crisis_window_after_s`` before it will do.  ``(None, 0)``
+        when they do not have the PID: another process may have used it before.
+        """
+        i = bisect.bisect_right(scans.times, kill.ts)
+        if i == 0:
+            return None, 0
+        since = kill.ts - self.crisis_window_after_s
+        last_scan = scans.times[i - 1]
+        if scans.unbroken_until(last_scan, kill.ts) >= kill.ts:
+            since = min(since, last_scan)
+        rows = store.conn.execute(
+            "SELECT ts, proc_id, rss FROM proc_samples "
+            "WHERE ts >= ? AND ts <= ? AND pid = ? ORDER BY ts DESC",
             (
-                row["message"]
-                for row in oom_lines
-                if last_ts - self.crisis_window_before_s
-                <= row["ts"]
-                <= last_ts + self.crisis_window_after_s
-                and _oom_line_pid(row["message"]) == span.pid
+                max(since, window.start_ts),
+                min(kill.ts, window.end_ts),
+                kill.victim.pid,
             ),
-            None,
+        ).fetchall()
+        if not rows:
+            return None, 0
+        proc_id = rows[0]["proc_id"]
+        rss = next((r["rss"] for r in rows if r["proc_id"] == proc_id and r["rss"]), 0)
+        span = scans.spans[proc_id, kill.victim.pid]
+        return span._replace(last_ts=rows[0]["ts"]), int(rss)
+
+    def _memory_around(
+        self, ts: float, sys_rows: list
+    ) -> tuple[Optional[int], Optional[dict]]:
+        """The host's memory at *ts*, and the crisis there was around it."""
+        mem_total = self._estimate_mem_total(self._nearest_sys_sample(ts, sys_rows))
+        if not mem_total:
+            return None, None
+        return mem_total, self._find_crisis_indicator(
+            sys_rows,
+            ts - self.crisis_window_before_s,
+            ts + self.crisis_window_after_s,
+            mem_total,
         )
 
     # ------------------------------------------------------------------
@@ -496,10 +644,11 @@ class OomKillRule(Rule):
 
         Checks (in order):
         1. psi_mem_full10 >= threshold
-        2. swap_out > 0
+        2. swap_out adds up to min_swap_out_bytes since the window's start
         3. mem_available < 5% of mem_total
         """
         threshold_5pct = mem_total * self.mem_avail_fraction
+        swapped_out = 0
         first = bisect.bisect_left(sys_rows, crisis_start, key=itemgetter("ts"))
         for row in itertools.islice(sys_rows, first, None):
             ts = row["ts"]
@@ -510,9 +659,9 @@ class OomKillRule(Rule):
             if psi is not None and psi >= self.psi_mem_full_threshold:
                 return {"type": "psi_mem_full10", "value": round(psi, 2), "ts": ts}
             # Criterion 2: swap_out activity.
-            swap_out = row["swap_out"]
-            if swap_out is not None and swap_out > 0:
-                return {"type": "swap_out", "value": int(swap_out), "ts": ts}
+            swapped_out += int(row["swap_out"] or 0)
+            if swapped_out >= self.min_swap_out_bytes:
+                return {"type": "swap_out", "value": swapped_out, "ts": ts}
             # Criterion 3: mem_available critically low.
             mem_avail = row["mem_available"]
             if mem_avail is not None and int(mem_avail) < threshold_5pct:
@@ -527,13 +676,13 @@ class OomKillRule(Rule):
         """Attempt to elevate *finding* confidence to HIGH via journalctl.
 
         Calls ``_read_oom_journal`` (monkeypatchable module function) and
-        searches for the process name or last-seen PID in OOM-kill log lines.
+        searches for an OOM-kill log line that names the last-seen PID.  The
+        name is not enough: another process of the same name may be the victim.
         Silently leaves confidence at MEDIUM on any failure, including if
         the caller-supplied function raises an exception (the defence-in-depth
         guard here mirrors the engine's per-rule try/except).
         """
         last_ts = finding.evidence.get("last_seen", 0.0)
-        process_name = finding.evidence.get("process_name", "")
 
         try:
             # Query journal for lines around the disappearance time.
@@ -548,14 +697,14 @@ class OomKillRule(Rule):
         if not journal_lines:
             return
 
-        # Check if any line references this process name.
         for line in journal_lines:
-            if process_name and process_name.lower() in line.lower():
+            victim = kernlog.oom_victim(line)
+            if victim is not None and victim.pid == finding.evidence["pid"]:
                 finding.confidence = Confidence.HIGH
                 finding.evidence["journal_line"] = line
                 return
 
-        # If we got OOM lines but none matched the process name,
+        # If we got OOM lines but none names this process,
         # still store the first line as corroborating evidence but keep MEDIUM.
         finding.evidence["journal_line_unmatched"] = journal_lines[0]
 

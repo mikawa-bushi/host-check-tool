@@ -766,16 +766,19 @@ class TestOomVictim:
 
     @pytest.mark.parametrize(
         ("oom_line_at", "matched"),
-        [(-180, True), (-181, False), (60, True), (61, False)],
+        [(-600, True), (0, True), (60, True), (61, False)],
     )
-    def test_the_kernel_line_names_the_victim_only_around_its_last_sample(
+    def test_the_kill_is_matched_with_the_sample_just_before_the_kernel_line(
         self, tmp_path, oom_line_at, matched
     ):
+        """A PID the last minute's scans no longer had is not taken for the victim."""
         store = self._oom(tmp_path, respawn=True, oom_line_at=oom_line_at)
 
-        found = self._run(store)
+        (f,) = self._run(store)
 
-        assert bool(found) is matched
+        assert f.evidence["pid"] == 1000
+        assert f.confidence is Confidence.HIGH
+        assert (f.evidence["last_seen"] is not None) is matched
         store.close()
 
     def test_the_kernel_line_reports_a_kill_without_a_host_wide_crisis(self, tmp_path):
@@ -790,8 +793,10 @@ class TestOomVictim:
     def test_a_kernel_line_about_another_pid_is_not_this_process(self, tmp_path):
         store = self._oom(tmp_path, respawn=False, kernel_pid=999)
 
-        (f,) = self._run(store)
+        kill, f = self._run(store)
 
+        assert kill.evidence["pid"] == 999
+        assert kill.confidence is Confidence.HIGH
         assert f.evidence["pid"] == 1000
         assert "kernel_line" not in f.evidence
         assert f.confidence is Confidence.MEDIUM
@@ -802,7 +807,7 @@ class TestOomVictim:
     ):
         store = self._oom(tmp_path, respawn=True, kernel_pid=999)
 
-        assert self._run(store) == []
+        assert [f.evidence["pid"] for f in self._run(store)] == [999]
         store.close()
 
     def test_the_report_names_the_script_of_the_victim(self, tmp_path):
@@ -814,7 +819,7 @@ class TestOomVictim:
         (detected,) = [
             line for line in f.proposal.splitlines() if line.startswith("[検出]")
         ]
-        assert "python3 gateway.py (PID 1000) が消滅" in detected
+        assert "python3 gateway.py (PID 1000) を強制終了" in detected
         assert "--port" not in f.proposal
         store.close()
 
@@ -852,11 +857,12 @@ class TestOomFindingsPerProgram:
         store = make_db(tmp_path, hours=7)
         swapping = [
             _host(
-                t0 + i, swap_out=4096 if any(e - 60 <= t0 + i <= e for e in ends) else 0
+                t0 + i, swap_out=_MiB if any(e - 60 <= t0 + i <= e for e in ends) else 0
             )
             for i in range(0, 7 * 3600, 10)
         ]
         proc_id = _register(store, "reportgen", "/opt/plc/reportgen", t0)
+        other = _register(store, "sshd", "/usr/sbin/sshd -D", t0)
         store.buffer("sys_samples", swapping)
         store.buffer(
             "proc_samples",
@@ -864,6 +870,10 @@ class TestOomFindingsPerProgram:
                 _sample(t0 + i, proc_id, pid, rss=400 * _MiB)
                 for pid, start, end in runs
                 for i in range(start, end + 1, 10)
+            ]
+            + [
+                _sample(t0 + i, other, 50, rss=20 * _MiB)
+                for i in range(0, 7 * 3600, 10)
             ],
         )
         store.buffer(
@@ -911,7 +921,7 @@ class TestOomFindingsPerProgram:
 class TestNoOomKillWhileTheProgramRuns:
     @staticmethod
     def _recorded(tmp_path, name, runs, swap_minutes):
-        """Twelve hours of an 8 GiB host with a 4 KiB swap-out in each of
+        """Twelve hours of an 8 GiB host with a 1 MiB swap-out in each of
         *swap_minutes*.  *runs* are ``(pid, start_h, end_h)`` of the program
         *name* (300 MiB, flat); a plc process runs throughout."""
         t0 = time.time() // 60 * 60 - 13 * _HOUR
@@ -919,7 +929,7 @@ class TestNoOomKillWhileTheProgramRuns:
         store.buffer(
             "sys_samples",
             [
-                _host(t0 + m * 60, swap_out=4096 if m in swap_minutes else 0)
+                _host(t0 + m * 60, swap_out=_MiB if m in swap_minutes else 0)
                 for m in range(12 * 60)
             ],
         )
@@ -968,7 +978,7 @@ class TestOomWithoutKernelLineJudgesTheProgramsSpan:
     def _recorded(tmp_path, runs, *, name="plc-gateway"):
         """Twelve hours of an 8 GiB host and the program *name* (300 MiB, flat).
 
-        *runs* are ``(pid, first_tick, end_tick)`` in 30 s samples.  A 4 KiB
+        *runs* are ``(pid, first_tick, end_tick)`` in 30 s samples.  A 1 MiB
         swap-out a minute before the last sample is the only memory crisis.
         """
         last_sample = max(end for _pid, _first, end in runs) - 1

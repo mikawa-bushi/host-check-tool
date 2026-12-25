@@ -19,7 +19,9 @@ from typing import List, NamedTuple, Optional, Tuple
 
 from .systemd import run_with_stderr
 
-_MAX_MESSAGE = 300
+# The kernel's "oom-kill:" line ends with the victim, after cgroup paths of a few
+# hundred characters.
+_MAX_MESSAGE = 1000
 # What journalctl prints when the --after-cursor value is not a cursor
 # ("Failed to seek to cursor: Invalid argument", exit 1).
 _CURSOR_REJECTED = "Failed to seek to cursor"
@@ -90,6 +92,46 @@ class KernelEvent(NamedTuple):
     ts: float
     kind: str
     message: str
+
+
+class OomVictim(NamedTuple):
+    """The process one kernel line says the OOM killer killed."""
+
+    pid: int
+    name: str  # the kernel's: at most 15 characters, and that of a thread for some
+    rss: int  # bytes, 0 when the line has no sizes
+    cgroup_limit: bool  # a cgroup reached its limit; the host had memory left
+    cgroup: Optional[str]  # path of that cgroup, when the line has it
+
+
+# "Killed process 1234 (name) total-vm:..., anon-rss:4kB, file-rss:4kB, ...", with
+# ", UID 48, " before the name on older kernels.
+_KILLED = re.compile(r"Killed process (\d+)(?:, UID \d+,)? \((.*)\)")
+_RSS_KB = re.compile(r"\b(?:anon|file|shmem)-rss:(\d+)kB")
+# "oom-kill:constraint=...,oom_memcg=/a,task_memcg=/b,task=name,pid=1234,uid=0",
+# logged just before it from Linux 4.19 on.  No oom_memcg: the whole host.
+_OOM_KILL = re.compile(
+    r"oom-kill:(?:.*?\boom_memcg=(?P<cgroup>.*?),task_memcg=)?"
+    r".*\btask=(?P<name>.*),pid=(?P<pid>\d+)"
+)
+
+
+def oom_victim(message: str) -> Optional[OomVictim]:
+    """Whom a kernel OOM line names as killed; None for the lines around it.
+
+    "<name> invoked oom-killer" names the process that asked for memory, not
+    the one killed for it.
+    """
+    m = _KILLED.search(message)
+    if m:
+        rss = sum(map(int, _RSS_KB.findall(message))) * 1024
+        in_cgroup = message.startswith("Memory cgroup out of memory")
+        return OomVictim(int(m[1]), m[2], rss, in_cgroup, None)
+    m = _OOM_KILL.search(message)
+    if m:
+        cgroup = m["cgroup"]
+        return OomVictim(int(m["pid"]), m["name"], 0, cgroup is not None, cgroup)
+    return None
 
 
 def classify(message: str) -> Optional[str]:

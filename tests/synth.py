@@ -874,9 +874,9 @@ def add_oom_scenario(
     Generates proc_samples for the process from *start_ts* up to
     ``start_ts + die_at_hours * 3600`` seconds, and sys_samples from
     *start_ts* up to ``start_ts + total_hours * 3600`` seconds.  The
-    sys_samples continue past the process's last sample so that
-    OOM-KILL-01 can observe the gap (recording continued after the process
-    disappeared).
+    sys_samples and the samples of a second process (``init``) continue past
+    the process's last sample so that OOM-KILL-01 can observe the gap
+    (recording continued after the process disappeared).
 
     If *crisis* is True, the sys_samples immediately before the process's
     final sample contain elevated ``psi_mem_full10`` (>= 1.0) and a reduced
@@ -938,6 +938,14 @@ def add_oom_scenario(
                 None,  # io_write_delta
             )
         )
+    init_id = store.proc_id_for(
+        name="init", cmdline_hash="init", cmdline_sample="/sbin/init", ts=start_ts
+    )
+    store.conn.commit()
+    proc_rows.extend(
+        (start_ts + i * 60.0, init_id, 1, 0.1, 10 * _MB, None, 1, 50, None, None)
+        for i in range(int(total_hours * 60))
+    )
     if proc_rows:
         store.buffer("proc_samples", proc_rows)
         store.flush(reason="synth")
