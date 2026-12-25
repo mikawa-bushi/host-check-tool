@@ -209,6 +209,10 @@ class TestOomDetect:
             "SELECT MIN(ts), MAX(ts) FROM proc_samples WHERE proc_id = ?", (proc_id,)
         ).fetchone()
         store.conn.execute(
+            "INSERT INTO proc_samples (ts, proc_id, pid, rss)"
+            " SELECT ts, proc_id + 1, 1, 1 FROM proc_samples"
+        )
+        store.conn.execute(
             "DELETE FROM proc_samples WHERE proc_id = ? AND ts BETWEEN ? AND ?",
             (proc_id, last_ts - 900.0, last_ts - 300.0),
         )
