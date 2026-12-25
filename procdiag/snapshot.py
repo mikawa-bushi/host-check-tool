@@ -289,7 +289,11 @@ def _check_disks(item: _Item, config: ProcdiagConfig) -> List[SnapshotItem]:
     inode_crit = _threshold(config, DiskInodeRule, "critical_pct")
     items: List[SnapshotItem] = []
     shown: Set[tuple] = set()
-    for part in psutil.disk_partitions(all=False):
+    parts = psutil.disk_partitions(all=False)
+    # A disc or image mounted read-only is full by design; a filesystem that is
+    # writable at any mount point can still fill up.
+    writable = {part.device for part in parts if not is_read_only(part.opts)}
+    for part in parts:
         if not is_watched_mount(part):
             continue
         path = part.mountpoint
@@ -301,7 +305,8 @@ def _check_disks(item: _Item, config: ProcdiagConfig) -> List[SnapshotItem]:
         # A bind mount shows a filesystem already listed under another path.
         first_mount = (part.device, usage.total) not in shown
         shown.add((part.device, usage.total))
-        status = _level(usage.percent, disk_warn, disk_crit)
+        can_fill = part.device in writable
+        status = _level(usage.percent, disk_warn, disk_crit) if can_fill else OK
         hint = (
             f"`du -sh {shell_quote(mp)}/* | sort -rh | head`"
             " で大きいディレクトリを確認してください"
@@ -320,7 +325,7 @@ def _check_disks(item: _Item, config: ProcdiagConfig) -> List[SnapshotItem]:
         total, used = _inode_usage(path)
         if total and first_mount:
             pct = used / total * 100.0
-            status = _level(pct, inode_warn, inode_crit)
+            status = _level(pct, inode_warn, inode_crit) if can_fill else OK
             hint = (
                 "小さなファイルが大量にあります。`df -i` と "
                 f"`sudo du --inodes -x {shell_quote(mp)} | sort -n | tail`"

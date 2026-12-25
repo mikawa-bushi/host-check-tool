@@ -2532,3 +2532,41 @@ class TestRowsWithoutUsedBytes:
         (f,) = _found(diag, "DISK-FULL-01")
         assert f.severity is Severity.CRITICAL
         assert f.evidence["used_pct"] == 96.0
+
+
+class TestReadOnlyMountsCannotFillUp:
+    @staticmethod
+    def _rows(start, hours, *, read_only_from, used_gib):
+        return [
+            {
+                "ts": start + m * 60,
+                "mountpoint": "/media/disc",
+                "total": 100 * _GiB,
+                "used": int(used_gib(m / 60) * _GiB),
+                "avail": 100 * _GiB - int(used_gib(m / 60) * _GiB),
+                "inodes_total": 1000,
+                "inodes_used": int(used_gib(m / 60) * 10),
+                "read_only": int(m >= read_only_from * 60),
+            }
+            for m in range(hours * 60 + 1)
+        ]
+
+    def test_a_disc_without_a_free_inode_is_no_problem(self, tmp_path):
+        store, start = _recording(tmp_path, 2)
+        _disk(store, self._rows(start, 2, read_only_from=0, used_gib=lambda h: 100))
+        store.close()
+
+        out = _check(store.path, only="DISK-INODE-01,DISK-FULL-01")
+
+        assert "診断: 問題は見つかりませんでした" in out
+        assert "未評価" not in out
+
+    def test_a_disk_that_turned_read_only_has_no_days_left(self, tmp_path):
+        store, start = _recording(tmp_path, 24)
+        _disk(
+            store, self._rows(start, 24, read_only_from=20, used_gib=lambda h: 40 + h)
+        )
+
+        diag = _run(store, "DISK-FULL-01", "DISK-INODE-01", "FS-READONLY-01")
+
+        assert [f.rule_id for f in diag.findings] == ["FS-READONLY-01"]

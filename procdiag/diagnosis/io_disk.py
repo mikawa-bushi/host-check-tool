@@ -57,7 +57,8 @@ class DiskFullRule(Rule):
     the ``used`` series is extrapolated to that space with
     :func:`~.trend.forecast_full` once the mount's current filesystem covers
     ``min_trend_hours`` of recording.  Rows recorded before ``avail`` existed
-    count usage against ``total``.
+    count usage against ``total``.  A mount that is read-only now is not judged:
+    nothing can fill it.
     """
 
     rule_id = "DISK-FULL-01"
@@ -95,11 +96,10 @@ class DiskFullRule(Rule):
         ).items():
             last = mrows[-1]
             used, total, capacity = last["used"], last["total"], usable_bytes(last)
-            if capacity <= 0:
+            if capacity <= 0 or _column(last, "read_only"):
                 continue
             used_pct = used / capacity * 100.0
             shown_pct = _shown_pct(used_pct, self.warning_pct, self.critical_pct)
-            writable = not _column(last, "read_only")
             forecast, hours = _forecast(
                 mrows, window, "used", capacity, self.min_trend_hours
             )
@@ -108,10 +108,10 @@ class DiskFullRule(Rule):
                 forecast.days_left > self.warning_days or forecast.one_step
             ):
                 forecast = None
-            by_level = writable and used_pct >= self.warning_pct
+            by_level = used_pct >= self.warning_pct
             if not (by_level or forecast):
                 continue
-            critical = (writable and used_pct >= self.critical_pct) or (
+            critical = used_pct >= self.critical_pct or (
                 forecast is not None and forecast.days_left <= self.critical_days
             )
 
@@ -321,10 +321,11 @@ def _forecast(
     """The forecast of one filesystem's *column* series, and the hours it covers.
 
     None unless *rows* cover *min_hours* of recording: a stick filled for a
-    few minutes, or one large copy in an hour, is not a trend.
+    few minutes, or one large copy in an hour, is not a trend.  None too for one
+    that is read-only now: it cannot fill up.
     """
     hours = _recorded_hours(rows, window)
-    if not covers(hours, min_hours):
+    if _column(rows[-1], "read_only") or not covers(hours, min_hours):
         return None, hours
     series = [(r["ts"], float(r[column])) for r in rows]
     return forecast_full(series, capacity, min_points=3), hours
@@ -346,9 +347,12 @@ def _forecast_pending(
 
     Each says how many more hours the mount's current filesystem needs.  The
     usage level is judged whatever the recording, so only the forecast waits.
+    A read-only mount has none to wait for.
     """
     pending = []
     for mount, fs in mounts.items():
+        if _column(fs.rows[-1], "read_only"):
+            continue
         hours = _recorded_hours(fs.rows, window)
         if not covers(hours, rule.min_trend_hours):
             pending.append(
@@ -921,7 +925,8 @@ class DiskInodeRule(Rule):
     filesystem's inode table long before its bytes run out.  Byte-based
     DISK-FULL-01 cannot see that, so this rule checks the latest inode usage
     per mount-point and extrapolates its growth like DISK-FULL-01 does, from
-    ``min_trend_hours`` of the mount's current filesystem.
+    ``min_trend_hours`` of the mount's current filesystem.  A read-only mount
+    takes no new file, so it is not judged.
     Filesystems without a fixed inode table (btrfs) record NULL and are skipped.
     """
 
@@ -968,6 +973,8 @@ class DiskInodeRule(Rule):
             store, window, _has_inodes
         ).items():
             last = mrows[-1]
+            if _column(last, "read_only"):
+                continue
             total, used = last["inodes_total"], last["inodes_used"]
             used_pct = used / total * 100.0
             forecast, _ = _forecast(
