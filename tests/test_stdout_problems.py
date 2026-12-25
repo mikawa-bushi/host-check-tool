@@ -36,12 +36,19 @@ def db(tmp_path_factory):
 
 
 def _run(db, *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **env):
+    # Not measured: in this folder the child finds no coverage config, and its
+    # statement-only data cannot be combined with the branch data.
+    inherited = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("COV_CORE", "COVERAGE_"))
+    }
     return subprocess.run(
         [sys.executable, "-m", "procdiag.cli", *map(str, args)],
         stdout=stdout,
         stderr=stderr,
         cwd=db.parent,
-        env={**os.environ, **env},
+        env={**inherited, **env},
         timeout=60,
     )
 
