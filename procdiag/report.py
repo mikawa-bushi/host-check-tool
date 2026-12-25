@@ -1132,7 +1132,7 @@ def _proposal_section(diag: Diagnosis) -> str:
                 f"<p>{_esc(line)}</p>" for line in f.proposal.splitlines()
             )
         else:
-            proposal_html = "<p>（提案テンプレートなし）</p>"
+            proposal_html = "<p>（提案なし）</p>"
 
         related_html = ""
         related = _related(f)

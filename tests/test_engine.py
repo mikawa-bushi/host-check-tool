@@ -867,7 +867,9 @@ class TestExtraRules:
             )
             engine = Engine(cfg, verbose=True)
             diag = engine.run(store, only=["TEST-EXTRA-01"])
-            assert any(f.rule_id == "TEST-EXTRA-01" for f in diag.findings)
+            (finding,) = [f for f in diag.findings if f.rule_id == "TEST-EXTRA-01"]
+            assert finding.proposal == ""
+            assert not any("提案" in step for step in diag.reasoning)
             store.close()
         finally:
             # Keep the global registry AND the module cache clean so re-running

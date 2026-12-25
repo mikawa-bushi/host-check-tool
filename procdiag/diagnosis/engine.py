@@ -15,7 +15,7 @@ differences from the netdiag engine:
   ``Finding.related``) and removed from the top-level list.
 - Each rule's ``evaluate()`` is wrapped in try/except; a crashing rule is
   logged to ``reasoning`` but does not abort the diagnosis.
-- Proposals are rendered from Jinja2 templates stored next to this package.
+- Proposals come from the per-rule functions in ``proposals.py``.
 """
 
 from __future__ import annotations
@@ -25,10 +25,7 @@ import re
 import time
 import traceback
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Optional
-
-from jinja2 import Environment, FileSystemLoader
 
 from ..config import ProcdiagConfig
 from ..core import (
@@ -51,9 +48,10 @@ from ..core import (
     rule_id_problems,
 )
 from ..core.result import blind_throughout, unobserved_hours
-from ..core.util import humanize_bytes, neutralize, shell_quote
+from ..core.util import local_minute
 from ..plugins import load_extra_rules, plugin_failures
 from ..storage import OPTIONAL_SAMPLER_TABLES
+from .proposals import PROPOSALS
 
 if TYPE_CHECKING:
     from ..storage import Storage
@@ -81,23 +79,6 @@ _CONFIDENCE_ORDER = {
     Confidence.LOW: 2,
 }
 
-# ---------------------------------------------------------------------------
-# Jinja2 template environment
-# ---------------------------------------------------------------------------
-
-_TEMPLATE_DIR = Path(__file__).parent / "templates"
-
-
-def _inert(value: object) -> object:
-    """Every substituted string is neutralised: host text stays on its line.
-
-    A backtick is shown as ``\\x60``: the proposals put commands between
-    backticks, so a name must not be able to open or close such a span.
-    """
-    if isinstance(value, str):
-        return neutralize(value).replace("`", "\\x60")
-    return value
-
 
 def _traceback_lines(exc: BaseException) -> list[str]:
     """*exc* as reasoning steps, one per line of the stack.
@@ -115,26 +96,6 @@ def _traceback_lines(exc: BaseException) -> list[str]:
         *lines,
         *(m.rstrip("\n") for m in traceback.format_exception_only(exc)),
     ]
-
-
-def _make_jinja_env() -> Environment:
-    """Return a Jinja2 environment backed by the templates/ directory.
-
-    Names from the host (processes, units, mount points) reach the templates as
-    evidence.  ``finalize`` keeps control characters and newlines out of the
-    proposal; ``shq`` quotes a value as one shell word and ``local_minute``
-    shows a timestamp as the host's local time.
-    """
-    env = Environment(
-        loader=FileSystemLoader(str(_TEMPLATE_DIR)),
-        autoescape=False,
-        keep_trailing_newline=True,
-        finalize=_inert,
-    )
-    env.filters["humanize_bytes"] = humanize_bytes
-    env.filters["local_minute"] = _local_minute
-    env.filters["shq"] = shell_quote
-    return env
 
 
 # A stretch without a system sample is a hole in the recording when it is
@@ -189,7 +150,6 @@ class Engine:
     ) -> None:
         self.config = config
         self.verbose = verbose
-        self._jinja = _make_jinja_env()
 
     # ------------------------------------------------------------------
     # Public API
@@ -293,7 +253,7 @@ class Engine:
            rule stays in ``evaluated_rules``); one that left a part unjudged
            for another reason says so through ``Rule.coverage_notes``, which
            become quality notes.
-        3. Render Jinja2 proposal templates into each Finding.
+        3. Write the proposal text of each Finding.
         4. Fold DISK-GROWTH-01 into DISK-FULL-01 (and any future fold pairs).
         5. Sort by severity → confidence.
         6. Build ObservationQuality from DB statistics.
@@ -620,18 +580,18 @@ class Engine:
         return Window(start_ts=lo, end_ts=hi), True
 
     def _render_proposal(self, finding: Finding, reasoning: list[str]) -> str:
-        """Render the Jinja2 proposal template for *finding*."""
-        template_name = f"{finding.rule_id}.j2"
+        """The proposal text for *finding*; empty for a rule that has none."""
+        write = PROPOSALS.get(finding.rule_id)
+        if write is None:
+            return ""
         try:
-            tmpl = self._jinja.get_template(template_name)
-            return tmpl.render(evidence=finding.evidence).strip()
+            return write(finding.evidence).strip()
         except Exception as exc:
-            msg = (
-                f"テンプレート {template_name} のレンダリングに失敗しました: "
+            reasoning.append(
+                f"{finding.rule_id} の提案文の生成に失敗しました: "
                 f"{type(exc).__name__}: {exc}"
             )
-            reasoning.append(msg)
-            return f"[提案テンプレートの生成に失敗: {exc}]"
+            return f"[提案文の生成に失敗: {exc}]"
 
     def _build_quality(
         self,
@@ -696,12 +656,12 @@ class Engine:
         future = store.future_bounds()
         if future is not None:
             notes.append(
-                f"{_local_minute(future[0])} 〜 {_local_minute(future[1])} の時刻の"
+                f"{local_minute(future[0])} 〜 {local_minute(future[1])} の時刻の"
                 "記録は、いまより先の時刻のため診断に使っていません"
                 " (記録中に時計が戻されたと考えられます)"
             )
         notes.extend(
-            f"{_local_minute(r['ts'])} に時計の巻き戻しを検出しました。"
+            f"{local_minute(r['ts'])} に時計の巻き戻しを検出しました。"
             "それより前の記録の時刻は、実際より進んでいた可能性があります"
             for r in store.rows(
                 "ops_events", since=since, until=until, where="kind = 'clock_skew'"
@@ -711,7 +671,7 @@ class Engine:
         if events_in_window:
             notes.extend(
                 dict.fromkeys(
-                    f"記録中に失敗した処理があります ({_local_minute(ts)} 以降): {detail}"
+                    f"記録中に失敗した処理があります ({local_minute(ts)} 以降): {detail}"
                     for ts, _, until, detail in store.session_events("sampler_failed")
                     if ts <= logged_until and until > window.start_ts
                 )
@@ -754,13 +714,9 @@ def _adjusted_config_notes(store: "Storage", window: Window) -> list[str]:
         if ts <= window.end_ts and until > window.start_ts:
             first.setdefault(detail, ts)
     return [
-        f"記録の設定を調整して記録しました ({_local_minute(ts)} 以降): {detail}"
+        f"記録の設定を調整して記録しました ({local_minute(ts)} 以降): {detail}"
         for detail, ts in first.items()
     ]
-
-
-def _local_minute(ts: float) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
 def _unobserved_notes(unobserved: list[Unobserved], window: Window) -> list[str]:
@@ -777,8 +733,8 @@ def _unobserved_notes(unobserved: list[Unobserved], window: Window) -> list[str]
         end = max(p.end_ts for p in periods)
         hours = unobserved_hours(periods, window)
         notes.append(
-            f"{reason} (診断した期間のうち {_local_minute(start)} 〜"
-            f" {_local_minute(end)} の {hours:.1f} 時間)"
+            f"{reason} (診断した期間のうち {local_minute(start)} 〜"
+            f" {local_minute(end)} の {hours:.1f} 時間)"
         )
     return notes
 
@@ -787,7 +743,7 @@ def holes_note(holes: tuple[tuple[float, float], ...]) -> str:
     """Say where the recording was interrupted, for a reader of a report."""
     total_hours = sum(end - start for start, end in holes) / 3600.0
     listed = [
-        f"{_local_minute(start)} 〜 {_local_minute(end)}"
+        f"{local_minute(start)} 〜 {local_minute(end)}"
         f" ({(end - start) / 3600.0:.1f} 時間)"
         for start, end in holes[:_HOLES_LISTED]
     ]

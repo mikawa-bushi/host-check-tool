@@ -110,7 +110,7 @@ class TestWhereToLookInTheKernelLog:
 
     def test_no_hint_in_the_package_reads_only_the_running_boot(self):
         package = Path(procdiag.__file__).parent
-        sources = [*package.rglob("*.py"), *package.rglob("*.j2")]
+        sources = list(package.rglob("*.py"))
         only_this_boot = []
         for source in sources:
             for command in re.findall(

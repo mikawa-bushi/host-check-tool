@@ -104,7 +104,7 @@ class Finding:
     detected_at: tuple[float, float]  # (start_ts, end_ts)
     confidence: Confidence
     related: list[str] = field(default_factory=list)  # folded Finding IDs
-    proposal: str = ""  # rendered Jinja2 proposal (T06 fills this)
+    proposal: str = ""  # proposal text (diagnosis/proposals.py)
     folded: list["Finding"] = field(default_factory=list)  # the Findings themselves
 
     def to_dict(self) -> dict[str, Any]:

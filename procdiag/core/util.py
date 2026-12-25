@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import sys
+import time
 from collections.abc import Hashable, Iterable, Mapping
 from typing import Any, Optional
 
@@ -48,6 +49,11 @@ def parse_duration(s: str) -> float:
     unit = m.group(2).lower()
     multipliers = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
     return value * multipliers[unit]
+
+
+def local_minute(ts: float) -> str:
+    """*ts* as the host's local time, to the minute."""
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
 def humanize_bytes(n: Optional[int]) -> str:
