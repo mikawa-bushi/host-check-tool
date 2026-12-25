@@ -36,7 +36,6 @@ from ..core import (
     Finding,
     Headline,
     MeasuredRule,
-    Measurement,
     MiB,
     Observation,
     Rule,
@@ -47,19 +46,17 @@ from ..core import (
 from ..core.util import humanize_bytes
 from .trend import (
     ProcessColumns,
+    ProcessTrendRule,
     ProcInstance,
     baseline_deviation,
     confidence_from_fit,
     detect_recurrence,
-    fit_shortfall_hours,
     learn_baseline,
     observed_fit,
     proc_details,
     proc_instances,
     proc_label,
-    proc_trend_observations,
     split_runs,
-    worst_process_per_program,
 )
 
 if TYPE_CHECKING:
@@ -124,7 +121,7 @@ def _is_python_process(name: str) -> bool:
 
 
 @register
-class MemLeakRule(MeasuredRule):
+class MemLeakRule(ProcessTrendRule, MeasuredRule):
     """Detect per-process memory leaks via linear regression on RSS rollups.
 
     Queries ``proc_rollup_1m`` for each registered process, fits a line to
@@ -153,24 +150,9 @@ class MemLeakRule(MeasuredRule):
     slope_warning_mb_h: float = 1.0
     # Minimum slope (MB/h) to escalate to CRITICAL.
     slope_critical_mb_h: float = 50.0
-    # Minimum R² for the regression to be considered reliable.
-    min_r2: float = 0.9
 
-    def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
-        return fit_shortfall_hours(store, window, ("proc_rollup_1m", "ts_min"))
-
-    def observe(self, store: "Storage", window: Window) -> list[Observation]:
-        return proc_trend_observations(
-            store.proc_rollup_columns(window.start_ts, window.end_ts),
-            store.proc_identities(),
-            "rss_avg",
-            min_span_hours=self.min_observation_hours,
-            unit=MiB,
-            holes=window.holes,
-        )
-
-    def report(self, measured: list[Measurement]) -> list[Finding]:
-        return worst_process_per_program(measured)
+    _column = "rss_avg"
+    _unit = MiB
 
     def judge(
         self, store: "Storage", window: Window, obs: Observation

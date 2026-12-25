@@ -31,13 +31,13 @@ from ..core import (
     Finding,
     Headline,
     MeasuredRule,
-    Measurement,
     Observation,
     Severity,
     Window,
     register,
 )
 from .trend import (
+    ProcessTrendRule,
     confidence_from_fit,
     days_until,
     fit_linear,
@@ -45,8 +45,6 @@ from .trend import (
     observed_fit,
     proc_details,
     proc_label,
-    proc_trend_observations,
-    worst_process_per_program,
 )
 
 if TYPE_CHECKING:
@@ -69,7 +67,7 @@ _THREADS_MAX_PATH = Path("/proc/sys/kernel/threads-max")
 
 
 @register
-class FdLeakRule(MeasuredRule):
+class FdLeakRule(ProcessTrendRule, MeasuredRule):
     """Detect per-process FD leaks via linear regression on fds_max rollups.
 
     Queries ``proc_rollup_1m`` for each registered process, fits a line to
@@ -100,23 +98,8 @@ class FdLeakRule(MeasuredRule):
 
     # Minimum slope (FDs/h) to emit an FD-LEAK-01 WARNING.
     slope_warning_fd_h: float = 0.5
-    # Minimum R² for the regression to be considered reliable.
-    min_r2: float = 0.9
 
-    def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
-        return fit_shortfall_hours(store, window, ("proc_rollup_1m", "ts_min"))
-
-    def observe(self, store: "Storage", window: Window) -> list[Observation]:
-        return proc_trend_observations(
-            store.proc_rollup_columns(window.start_ts, window.end_ts),
-            store.proc_identities(),
-            "fds_max",
-            min_span_hours=self.min_observation_hours,
-            holes=window.holes,
-        )
-
-    def report(self, measured: list[Measurement]) -> list[Finding]:
-        return worst_process_per_program(measured)
+    _column = "fds_max"
 
     def judge(
         self, store: "Storage", window: Window, obs: Observation
@@ -189,7 +172,7 @@ def _host_threads_max(store: "Storage") -> Optional[int]:
 
 
 @register
-class ThreadLeakRule(MeasuredRule):
+class ThreadLeakRule(ProcessTrendRule, MeasuredRule):
     """Detect per-process thread leaks via linear regression on threads_max rollups.
 
     Queries ``proc_rollup_1m`` for each registered process, fits a line to
@@ -216,23 +199,8 @@ class ThreadLeakRule(MeasuredRule):
 
     # Minimum slope (threads/h) to emit a THREAD-LEAK-01 WARNING.
     slope_warning_h: float = 0.5
-    # Minimum R² for the regression to be considered reliable.
-    min_r2: float = 0.9
 
-    def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
-        return fit_shortfall_hours(store, window, ("proc_rollup_1m", "ts_min"))
-
-    def observe(self, store: "Storage", window: Window) -> list[Observation]:
-        return proc_trend_observations(
-            store.proc_rollup_columns(window.start_ts, window.end_ts),
-            store.proc_identities(),
-            "threads_max",
-            min_span_hours=self.min_observation_hours,
-            holes=window.holes,
-        )
-
-    def report(self, measured: list[Measurement]) -> list[Finding]:
-        return worst_process_per_program(measured)
+    _column = "threads_max"
 
     def judge(
         self, store: "Storage", window: Window, obs: Observation

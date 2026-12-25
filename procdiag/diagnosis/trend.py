@@ -35,7 +35,7 @@ from ..core import Confidence, Finding, Measurement, Observation, Window, covers
 from ..core.util import CMDLINE_SAMPLE_CHARS
 
 if TYPE_CHECKING:
-    from ..storage import ProcIdentity, Storage
+    from ..storage import Storage
 
 # ---------------------------------------------------------------------------
 # TrendFit — result of linear regression
@@ -403,50 +403,6 @@ def proc_instances(
     return [i for instances in by_program.values() for i in instances]
 
 
-def proc_trend_observations(
-    processes: ProcessColumns,
-    identities: Mapping[int, "ProcIdentity"],
-    column: str,
-    *,
-    min_span_hours: float,
-    unit: float = 1.0,
-    holes: Sequence[tuple[float, float]] = (),
-) -> list[Observation]:
-    """One Observation per program instance whose *column* trend can be fitted.
-
-    *processes* is ``Storage.proc_rollup_columns()`` and *identities*
-    ``Storage.proc_identities()``.
-    """
-    observations = []
-    for instance in proc_instances(processes, column):
-        fit = instance.fit(
-            min_points=_FIT_MIN_POINTS, min_span_hours=min_span_hours, holes=holes
-        )
-        if fit is None:
-            continue
-        identity = identities.get(instance.proc_id)
-        observations.append(
-            Observation(
-                subject=identity.name if identity else f"proc_{instance.proc_id}",
-                identity=identity.cmdline_hash if identity else None,
-                value=fit.slope_per_hour / unit,
-                evidence={
-                    "proc_id": instance.proc_id,
-                    "pid": instance.pid,
-                    "pids": instance.pids,
-                    "last_seen": instance.last_ts,
-                    "script": script_label(identity.cmdline) if identity else None,
-                    "r2": fit.r2,
-                    "n": fit.n,
-                    "span_hours": fit.span_hours,
-                    "step_seconds": fit.step_seconds,
-                    "last_value": instance.last_value,
-                },
-            )
-        )
-    return observations
-
-
 def proc_details(obs: Observation) -> dict[str, Any]:
     """The evidence that tells which process a per-process finding is about."""
     ev = obs.evidence
@@ -550,6 +506,64 @@ def worst_process_per_program(measured: Iterable[Measurement]) -> list[Finding]:
             )
         kept.append(worst)
     return kept
+
+
+class ProcessTrendRule:
+    """What the rules on a growing per-process column of the rollup share.
+
+    Mixed into a :class:`~procdiag.core.MeasuredRule`: ``observe`` fits a line
+    to ``_column`` for every program instance (see :func:`proc_instances`), and
+    ``report`` names the worst process of each program.  The rule judges the
+    slope.
+    """
+
+    # Minimum R² for the regression to be considered reliable.
+    min_r2: float = 0.9
+    # Not thresholds: the underscore keeps them out of ``Rule.tunables()``.
+    _column: str
+    _unit: float = 1.0
+
+    def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
+        return fit_shortfall_hours(store, window, ("proc_rollup_1m", "ts_min"))
+
+    def observe(self, store: "Storage", window: Window) -> list[Observation]:
+        """One Observation per program instance whose trend can be fitted."""
+        identities = store.proc_identities()
+        observations = []
+        for instance in proc_instances(
+            store.proc_rollup_columns(window.start_ts, window.end_ts), self._column
+        ):
+            fit = instance.fit(
+                min_points=_FIT_MIN_POINTS,
+                min_span_hours=self.min_observation_hours,
+                holes=window.holes,
+            )
+            if fit is None:
+                continue
+            identity = identities.get(instance.proc_id)
+            observations.append(
+                Observation(
+                    subject=identity.name if identity else f"proc_{instance.proc_id}",
+                    identity=identity.cmdline_hash if identity else None,
+                    value=fit.slope_per_hour / self._unit,
+                    evidence={
+                        "proc_id": instance.proc_id,
+                        "pid": instance.pid,
+                        "pids": instance.pids,
+                        "last_seen": instance.last_ts,
+                        "script": script_label(identity.cmdline) if identity else None,
+                        "r2": fit.r2,
+                        "n": fit.n,
+                        "span_hours": fit.span_hours,
+                        "step_seconds": fit.step_seconds,
+                        "last_value": instance.last_value,
+                    },
+                )
+            )
+        return observations
+
+    def report(self, measured: list[Measurement]) -> list[Finding]:
+        return worst_process_per_program(measured)
 
 
 def observed_fit(obs: Observation, unit: float = 1.0) -> TrendFit:
