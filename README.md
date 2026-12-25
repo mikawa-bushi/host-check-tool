@@ -291,7 +291,7 @@ user ユニットは `--config` を付ける運用を勧める。付けないと
 ## 設定
 
 `procdiag init` で生成される `config.py` を編集する。
-Pydantic モデルで検証されるため、タイポや型ミスは起動時にエラーになる。
+各項目は読み込むときに確かめるため、項目名の打ち間違いや型の誤りは起動時にエラーになる (誤りは 1 件 1 行で、どの項目の何が誤りかを示す)。
 間隔・しきい値・容量などの数値に NaN や inf は書けない (`rules.overrides` で書けないのは NaN だけ)。
 ただし、0.6 が通した `budget.throttle_factor` の NaN / inf だけは、断らずに 1.1 として使い、警告を出す。
 `db_path` の相対パスは、この `config.py` のあるフォルダからの位置である。
@@ -341,7 +341,6 @@ rules=RulesConfig(
 
 - Python 3.10+
 - psutil — OS メトリクス取得
-- pydantic — 設定バリデーション
 - jinja2 — 診断の提案文テンプレートのレンダリング (HTML レポート本体は標準ライブラリのみで生成)
 - click — CLI フレームワーク
 - 標準ライブラリのみ (sqlite3, signal, threading, …)

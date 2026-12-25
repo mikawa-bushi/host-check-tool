@@ -272,7 +272,7 @@ procdiag compare before.db after.db                              # 2 つの DB (
 host-check-tool/
 ├── procdiag/
 │   ├── cli.py            # Click CLI (record / check / status / ...)
-│   ├── config.py         # Pydantic 設定モデル (ProcdiagConfig)
+│   ├── config.py         # 設定モデル (ProcdiagConfig)
 │   ├── recorder.py       # 常駐ループ (Recorder) — サンプラーを束ねる
 │   ├── scheduler.py      # TierScheduler — 多間隔ジョブの軽量実行
 │   ├── storage.py        # SQLite 時系列ストア (WAL/バッファ/ロールアップ)。make_row で名前付き行を生成
