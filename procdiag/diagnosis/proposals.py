@@ -813,9 +813,11 @@ def _service_restart(ev: Evidence) -> str:
         )
     if maybe_clean:
         grounds += (
-            f"{_inert(maybe_clean)} 回の再起動は、記録したユーザーがジャーナルを"
-            "読めなかったため見分けられず、異常終了の後として数えました "
-            "(ジャーナルを読むには root または systemd-journal / adm グループが必要)。"
+            f"{_inert(maybe_clean)} 回の再起動は、「Failed with result」の行を"
+            "確かめられず見分けられないため、異常終了の後として数えました (記録した"
+            "ユーザーがジャーナルを読めなかったか、ユニットの LogLevelMax= が warning "
+            "より低くこの行が残らない場合です。ジャーナルを読むには root または "
+            "systemd-journal / adm グループが必要)。"
         )
     if failed_at_start:
         grounds += "最初の確認で既に failed だったのは、それより前に起きた停止です。"
@@ -839,7 +841,8 @@ def _service_restart(ev: Evidence) -> str:
     if maybe_clean:
         stopgap += (
             f"異常終了の記録は `journalctl -u {_shq(unit)} | grep 'Failed with result'`"
-            " で確認できます。"
+            " で確認できます (`LogLevelMax=` が warning より低いユニットでは、この行は"
+            "残りません)。"
         )
     if clean:
         stopgap += (
