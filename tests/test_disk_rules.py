@@ -1830,6 +1830,25 @@ class TestAnotherMediumIsToldByItsFilesystemUuid:
         assert _found(diag, "DISK-FULL-01") == []
         assert diag.skipped_rules == []
 
+    def test_rows_without_a_uuid_after_a_swap_do_not_join_the_two_sticks(
+        self, tmp_path
+    ):
+        store, start = _recording(tmp_path, 24)
+        rows = _media(
+            start,
+            (0, 12, 128, lambda h: 5, _STICK_A),
+            (12 + 1 / 60, 24, 128, lambda h: 10 + 0.1 * (h - 12), _STICK_B),
+        )
+        for row in rows:
+            if row["ts"] - start > 20 * _HOUR:
+                row["fs_uuid"] = None
+        _disk(store, rows)
+
+        diag = _run(store, "DISK-FULL-01")
+
+        assert _found(diag, "DISK-FULL-01") == []
+        assert diag.skipped_rules == []
+
     @pytest.mark.parametrize("hours_after, days_left", [(8, 8.8), (22, 8.3)])
     def test_a_stick_five_percent_smaller_is_forecast_from_its_own_rows(
         self, tmp_path, hours_after, days_left

@@ -101,16 +101,42 @@ class TestUnmountedDisk:
         (tmp_path / "mnt").symlink_to(tmp_path / "var" / "mnt")
         written = tmp_path / "mnt" / "usb"
         tables([written], [])
-        assert unmounted_disk(written / "rec" / "procdiag.db") == str(real)
+        assert unmounted_disk(written / "rec" / "procdiag.db") == str(written)
         tables([written], [real])
         assert unmounted_disk(written / "rec" / "procdiag.db") is None
 
+    def test_relative_path_in_a_folder_entered_through_a_symlink(
+        self, tables, monkeypatch, tmp_path
+    ):
+        real = tmp_path / "var" / "mnt" / "usb"
+        real.mkdir(parents=True)
+        (tmp_path / "mnt").symlink_to(tmp_path / "var" / "mnt")
+        written = tmp_path / "mnt" / "usb"
+        tables([written], [])
+        monkeypatch.chdir(written)
+        monkeypatch.setenv("PWD", str(written))
+        assert unmounted_disk("rec/procdiag.db") == str(written)
+        assert _check_db_disk(ProcdiagConfig(db_path="rec/x.db")).status == "degraded"
+
+    @pytest.mark.parametrize("pwd", ["elsewhere", "absent", None])
+    def test_a_pwd_that_is_not_the_current_folder_is_ignored(
+        self, tables, monkeypatch, tmp_path, usb, pwd
+    ):
+        (tmp_path / "elsewhere").mkdir()
+        tables([usb], [])
+        monkeypatch.chdir(usb)
+        if pwd is None:
+            monkeypatch.delenv("PWD", raising=False)
+        else:
+            monkeypatch.setenv("PWD", str(tmp_path / pwd))
+        assert unmounted_disk("procdiag.db") == str(usb)
+
     def test_only_the_db_path_is_looked_up(self, tables, monkeypatch, tmp_path, usb):
-        nas = tmp_path / "nas"
+        nas = tmp_path / "us"  # the start of "usb", but not a folder above the DB
         nas.mkdir()
         tables([usb, nas], [nas])
         seen: list[str] = []
-        for name in ("lstat", "stat"):
+        for name in ("lstat", "stat", "access", "listdir", "scandir", "readlink"):
             real = getattr(os, name)
 
             def spy(path, *args, _real=real, **kwargs):

@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
 import pytest
+from click.testing import CliRunner
 
+from procdiag.cli import cli
 from procdiag.config import ProcdiagConfig, SamplingConfig
 from procdiag.core.sampler import RunContext
 from procdiag.recorder import Recorder
+from procdiag.storage import Storage
 
 _SET_COMM = (
     "import os, time; "
@@ -175,3 +180,45 @@ def test_a_cgroup_unit_with_non_utf8_bytes_is_recorded(tmp_path: Path, record):
     ).fetchall()
     assert rows
     assert set(rows) == {(r"system.slice/\x91\xaa\x92\xe8.service", 4096)}
+
+
+class TestCommandsGivenAPathThatIsNotUtf8:
+    @pytest.fixture
+    def folder(self, tmp_path: Path) -> str:
+        path = os.fsencode(tmp_path) + b"/d\x91"
+        os.mkdir(path)
+        with Storage(Path(os.fsdecode(path)) / "x.db"):
+            pass
+        return os.fsdecode(path)
+
+    @staticmethod
+    def _run(*argv: str) -> str:
+        result = CliRunner().invoke(cli, argv)
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        return result.stdout
+
+    def test_the_path_is_shown_escaped(self, folder):
+        for argv in (
+            ("init", f"{folder}/new"),
+            ("status", "--db", f"{folder}/x.db"),
+            ("check", "--db", f"{folder}/x.db", "-o", f"{folder}/r.html"),
+        ):
+            assert r"d\udc91" in self._run(*argv), argv
+        assert os.path.exists(f"{folder}/new/config.py")
+        assert os.path.exists(f"{folder}/r.html")
+
+    def test_doctor_names_the_place_of_the_db(self, folder):
+        assert r"d\x91 はディレクトリです" in self._run("doctor", "--db", folder)
+        checks = json.loads(self._run("doctor", "--db", folder, "--format", "json"))
+        (place,) = [c["detail"] for c in checks if c["name"] == "db_disk"]
+        assert r"d\x91 はディレクトリです" in place
+
+    def test_bundle_keeps_the_doctor_result(self, folder, tmp_path):
+        config = Path(folder) / "config.py"
+        config.write_text(
+            "from procdiag.config import ProcdiagConfig\nconfig = ProcdiagConfig()\n"
+        )
+        out = tmp_path / "b.tar.gz"
+        self._run("bundle", "--config", str(config), "--out", str(out))
+        with tarfile.open(out) as tar:
+            assert "b/doctor.json" in tar.getnames()

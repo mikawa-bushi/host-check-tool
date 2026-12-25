@@ -32,6 +32,7 @@ from procdiag.doctor import (
     _check_cgroup_v2,
     _check_config_security,
     _check_db_disk,
+    _check_disk_uuid,
     _check_io_counters,
     _check_journal,
     _check_psi,
@@ -579,18 +580,41 @@ class TestCheckDbDisk:
 
 
 # ===========================================================================
+# disk_uuid
+# ===========================================================================
+
+
+class TestCheckDiskUuid:
+    def test_ok_when_udev_links_a_filesystem(self, tmp_path, monkeypatch):
+        (tmp_path / "1A2B-3C4D").write_text("")
+        monkeypatch.setattr("procdiag.samplers.disk._BY_UUID", str(tmp_path))
+        assert _check_disk_uuid().status == "ok"
+
+    @pytest.mark.parametrize("exists", [True, False])
+    def test_says_which_rules_cannot_tell_a_swap_without_the_links(
+        self, tmp_path, monkeypatch, exists
+    ):
+        folder = tmp_path if exists else tmp_path / "absent"
+        monkeypatch.setattr("procdiag.samplers.disk._BY_UUID", str(folder))
+        check = _check_disk_uuid()
+        assert check.status == "info"
+        for rule_id in ("DISK-FULL-01", "DISK-INODE-01", "FS-READONLY-01"):
+            assert rule_id in check.detail
+
+
+# ===========================================================================
 # run_doctor — integration
 # ===========================================================================
 
 
 class TestRunDoctor:
-    def test_returns_10_checks(self, default_config):
+    def test_returns_11_checks(self, default_config):
         checks = run_doctor(
             default_config,
             proc_root=PROC_TREE,
             cgroup_root=CGROUP_TREE,
         )
-        assert len(checks) == 10
+        assert len(checks) == 11
 
     def test_check_names_in_order(self, default_config):
         checks = run_doctor(
@@ -607,6 +631,7 @@ class TestRunDoctor:
             "smaps",
             "journal",
             "sensors",
+            "disk_uuid",
             "db_disk",
             "config_security",
             "budget",
@@ -674,15 +699,15 @@ class TestRunDoctor:
                 proc_root=PROC_TREE,
                 cgroup_root=CGROUP_TREE,
             )
-        assert len(checks) == 10
+        assert len(checks) == 11
         sensors = next(c for c in checks if c.name == "sensors")
         # sensors exceptions are caught → info status.
         assert sensors.status == "info"
 
     def test_smoke_real_machine(self):
-        """Smoke test: run_doctor on the real machine returns 10 checks without exception."""
+        """Smoke test: run_doctor on the real machine returns 11 checks without exception."""
         checks = run_doctor(ProcdiagConfig())
-        assert len(checks) == 10
+        assert len(checks) == 11
         for c in checks:
             assert isinstance(c, DoctorCheck)
             assert c.status in ("ok", "degraded", "info")
@@ -715,7 +740,7 @@ class TestDoctorCli:
         assert result.exit_code in (0, 2)
         data = json.loads(result.output)
         assert isinstance(data, list)
-        assert len(data) == 10
+        assert len(data) == 11
         for item in data:
             assert "name" in item
             assert "label" in item
@@ -887,4 +912,4 @@ class TestCheckConfigSecurity:
             config_path=str(p),
         )
         assert any(c.name == "config_security" for c in checks)
-        assert len(checks) == 10
+        assert len(checks) == 11

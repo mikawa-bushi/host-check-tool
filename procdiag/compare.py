@@ -415,7 +415,7 @@ class Note:
         if self.kind is NoteKind.SCHEMA_DIFFERS:
             return (
                 f"DB の形式が異なります (修正前: 版 {d['before']} / 修正後: 版 {d['after']})。"
-                "一部のルールは片側でしか評価できません"
+                "古い版の記録には無い項目があり、一部のルールの結果に影響することがあります"
             )
         if self.kind is NoteKind.RECORDING_CONFIG_DIFFERS:
             return (

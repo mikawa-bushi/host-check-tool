@@ -69,6 +69,10 @@ def _quote(word: str) -> str:
             out.append(_C_ESCAPES[ch])
         elif ord(ch) < 0x20 or ord(ch) == 0x7F:
             out.append(f"\\x{ord(ch):02x}")
+        elif "\udc80" <= ch <= "\udcff":
+            # A byte that is not UTF-8 (surrogateescape): systemd ignores a line
+            # with one, but reads the escape.
+            out.append(f"\\x{ord(ch) - 0xDC00:02x}")
         else:
             out.append(ch)
     return '"' + "".join(out) + '"'

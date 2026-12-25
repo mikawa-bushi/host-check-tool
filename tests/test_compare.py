@@ -369,6 +369,8 @@ class TestNotesAndExitCodes:
         }
         host = next(n for n in cmp.notes if n.kind is NoteKind.HOSTNAME_DIFFERS)
         assert host.message == "記録ホストが異なります (修正前: pc01 / 修正後: pc02)"
+        schema = next(n for n in cmp.notes if n.kind is NoteKind.SCHEMA_DIFFERS)
+        assert "影響することがあります" in schema.message
 
     def test_partial_raw_coverage_names_the_raw_rules(self):
         before = _diag(evaluated=["MEM-LEAK-01", "CPU-SATURATION-01", "OOM-KILL-01"])
