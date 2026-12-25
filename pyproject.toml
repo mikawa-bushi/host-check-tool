@@ -19,15 +19,11 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 packages = [{ include = "procdiag" }]
-include = [
-    "procdiag/diagnosis/templates/*",
-]
 
 [tool.poetry.dependencies]
 python = "^3.10"
 psutil = "^7.0"
 pydantic = "^2.7"
-jinja2 = "^3.1"
 click = "^8.1"
 
 [tool.poetry.scripts]
