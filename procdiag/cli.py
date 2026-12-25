@@ -10,7 +10,7 @@ Design mirrors netdiag's ``cli.py`` where possible:
 
 - ``click.group`` + ``version_option``
 - Thin command handlers: all logic lives in the library modules, imported
-  inside each command so ``procdiag --help`` stays fast (no psutil / jinja2 /
+  inside each command so ``procdiag --help`` stays fast (no psutil /
   rule-registry import just to print usage).
 - ``load_plugins()`` called once at group invocation (same as netdiag).
 """
