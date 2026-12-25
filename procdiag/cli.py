@@ -18,6 +18,7 @@ Design mirrors netdiag's ``cli.py`` where possible:
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import shlex
@@ -530,6 +531,10 @@ class _ProcdiagGroup(_HelpGroup):
             raise
 
     def invoke(self, ctx: click.Context) -> Any:
+        # A path that is not UTF-8 is shown escaped, as Python does on stderr,
+        # instead of ending the command with a UnicodeEncodeError.
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(errors="backslashreplace")
         try:
             try:
                 return super().invoke(ctx)

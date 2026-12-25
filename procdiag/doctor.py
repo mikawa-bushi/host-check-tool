@@ -33,7 +33,7 @@ import psutil
 
 from . import kernlog
 from .config import DEFAULT_CONFIG_PATH, ProcdiagConfig, config_trust_problem
-from .core.util import GiB, MiB
+from .core.util import GiB, MiB, storable_text
 from .mounts import unmounted_disk
 from .output import read_only_filesystem
 from .samplers.thermal import ThermalSampler
@@ -84,7 +84,7 @@ def _doctor_check(
             except Exception as exc:
                 status = on_error
                 detail = f"{what}チェック中に予期しない例外が発生しました: {exc}"
-            return DoctorCheck(name=name, label=label, status=status, detail=detail)
+            return DoctorCheck(name, label, status, storable_text(detail))
 
         return run
 

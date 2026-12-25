@@ -122,6 +122,14 @@ def _value(args: list[str], option: str) -> str:
     return args[args.index(option) + 1]
 
 
+def test_a_path_that_is_not_utf8_is_written_as_escapes(tmp_path):
+    # systemd ignores a line that is not UTF-8 ("String is not UTF-8 clean").
+    folder = os.fsdecode(os.fsencode(tmp_path) + b"/d\x91")
+    unit = _print("--db", f"{folder}/x.db")
+    unit.encode("utf-8")
+    assert f'--db "{tmp_path}/d\\x91/x.db"' in unit
+
+
 def test_systemd_split_reads_quotes_and_escapes():
     assert systemd_split(r'/bin/x "a b" \x41 "50%%" "$$HOME" it\'s') == [
         "/bin/x",
