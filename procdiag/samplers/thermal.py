@@ -35,7 +35,7 @@ _FALLBACK_CHIPS = frozenset({"acpitz", "soc_thermal"})
 
 @register_sampler
 class ThermalSampler(Sampler):
-    """Tier-3 sampler: hottest CPU temperature and current/max CPU frequency."""
+    """Tier-3 sampler: hottest CPU temperature and the fastest core's clock."""
 
     name = "thermal"
     title = "CPU温度・クロック (サーマルスロットリング検出)"
@@ -106,15 +106,18 @@ class ThermalSampler(Sampler):
 
     @staticmethod
     def _read_freq() -> Tuple[Optional[float], Optional[float]]:
-        """Return ``(current_mhz, max_mhz)``, each None when unavailable."""
+        """Return ``(current_mhz, max_mhz)``, each None when unavailable.
+
+        The current clock is that of the fastest core.  Idle cores clock down, so
+        the average falls when one core works, while a CPU that sheds heat holds
+        back every core.  The maximum is the highest of any core, so the slower
+        kind of core at full clock does not hide a throttled faster one.
+        """
         try:
-            f = psutil.cpu_freq()
+            cores = psutil.cpu_freq(percpu=True) or []
         except Exception:
             return (None, None)
-        if f is None:
-            return (None, None)
-        cur = getattr(f, "current", None)
-        mx = getattr(f, "max", None)
-        cur = float(cur) if cur else None
-        mx = float(mx) if mx else None  # a reported 0.0 max means "unknown"
-        return (cur, mx)
+        # A reported 0.0 maximum means "unknown".
+        cur = max((core.current or 0.0 for core in cores), default=0.0)
+        mx = max((core.max or 0.0 for core in cores), default=0.0)
+        return (float(cur) or None, float(mx) or None)

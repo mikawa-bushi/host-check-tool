@@ -339,7 +339,7 @@ def _fake_sensors(monkeypatch, sensors):
         raising=False,
     )
     monkeypatch.setattr(
-        thmod.psutil, "cpu_freq", lambda percpu=False: _Freq(900.0, 800.0, 4200.0)
+        thmod.psutil, "cpu_freq", lambda percpu: [_Freq(900.0, 800.0, 4200.0)]
     )
 
 
@@ -432,7 +432,7 @@ class TestThermalSampler:
             lambda: {"coretemp": [_Temp()]},
             raising=False,
         )
-        monkeypatch.setattr(thmod.psutil, "cpu_freq", lambda: _Freq())
+        monkeypatch.setattr(thmod.psutil, "cpu_freq", lambda percpu: [_Freq()])
 
         batches = ThermalSampler().collect(None)
         assert len(batches) == 1
@@ -447,6 +447,58 @@ class TestThermalSampler:
             raise OSError("no sensors")
 
         monkeypatch.setattr(thmod.psutil, "sensors_temperatures", _boom, raising=False)
-        monkeypatch.setattr(thmod.psutil, "cpu_freq", lambda: None)
+        monkeypatch.setattr(thmod.psutil, "cpu_freq", lambda percpu: [])
 
         assert ThermalSampler().collect(None) == []
+
+
+class TestCpuClock:
+    """What is recorded and diagnosed on a CPU whose cores run at different clocks."""
+
+    @staticmethod
+    def _diagnose(tmp_path, monkeypatch, cores):
+        """Record five minutes at 90 °C of *cores* (``(MHz, max MHz)``) and diagnose."""
+        hot = {"coretemp": [_Sensor("Package", 90.0, 100, 100)]}
+        monkeypatch.setattr(
+            thmod.psutil, "sensors_temperatures", lambda: hot, raising=False
+        )
+        monkeypatch.setattr(
+            thmod.psutil._psplatform,
+            "cpu_freq",
+            lambda: [_Freq(cur, 400.0, mx) for cur, mx in cores],
+        )
+        start = time.time() - 300
+        rows = []
+        for i in range(30):
+            monkeypatch.setattr(thmod.time, "time", lambda i=i: start + 10 * i)
+            (batch,) = ThermalSampler().collect(None)
+            rows += batch.rows
+        monkeypatch.undo()
+        return _diagnose_rows(tmp_path, rows)
+
+    def test_one_busy_core_among_idle_ones_is_not_throttling(
+        self, tmp_path, monkeypatch
+    ):
+        cores = [(4700.0, 4800.0)] + [(900.0, 4800.0)] * 7
+
+        assert self._diagnose(tmp_path, monkeypatch, cores) == []
+
+    @pytest.mark.parametrize(
+        "cores, ratio",
+        [
+            ([(2400.0, 4800.0)] * 8, 0.5),
+            ([(2400.0, 4800.0)] + [(900.0, 4800.0)] * 7, 0.5),
+            ([(2500.0, 5000.0)] * 4 + [(3500.0, 3800.0)] * 8, 0.7),
+        ],
+        ids=["every-core", "one-core-the-rest-idle", "fast-cores-of-a-hybrid"],
+    )
+    def test_a_throttled_cpu_is_reported(self, tmp_path, monkeypatch, cores, ratio):
+        (f,) = self._diagnose(tmp_path, monkeypatch, cores)
+
+        assert f.rule_id == "THERMAL-01"
+        assert f.evidence["median_freq_ratio"] == ratio
+
+    def test_clocks_without_a_maximum_are_recorded_without_a_finding(
+        self, tmp_path, monkeypatch
+    ):
+        assert self._diagnose(tmp_path, monkeypatch, [(2112.0, 0.0)] * 4) == []
