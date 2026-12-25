@@ -602,7 +602,9 @@ class DiskGrowthRule(Rule):
     Computes the daily growth rate per ``path`` as ``(last - first) / days``
     over the complete scans: a scan cut short by its time budget
     (``is_estimate``) counted only part of the directory.  A window whose scans
-    were all cut short is not evaluated.
+    were all cut short is not evaluated.  Scans from before the path's mount
+    point got the filesystem it has now (a disk mounted later, another stick)
+    measured something else and are left out.
     Fires INFO when the rate exceeds the threshold; escalates to WARNING when
     the rate exceeds twice the threshold.  When the directory lies on the
     same mount-point as a DISK-FULL-01 finding the engine will fold this
@@ -667,53 +669,23 @@ class DiskGrowthRule(Rule):
         The scans of a recording of 12 hours span less: the first is at its
         start and the last up to one scan interval before its end.
         """
-        stamps: dict[str, list[float]] = {}
-        for row in store.rows(
-            "dir_samples", since=window.start_ts, until=window.end_ts
-        ):
-            if _complete(row):
-                stamps.setdefault(row["path"], []).append(row["ts"])
-        spans = [max(ts) - min(ts) for ts in stamps.values() if len(ts) >= 2]
+        spans = [
+            series[-1][0] - series[0][0]
+            for _, series in _growth_series(store, window).values()
+            if len(series) >= 2
+        ]
         if not spans:
             return 0.0
         return max(0.0, _DISK_GROWTH_MIN_SPAN_HOURS - max(spans) / 3600.0)
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run DISK-GROWTH-01 against the observation window."""
-        dir_rows = store.rows(
-            "dir_samples",
-            since=window.start_ts,
-            until=window.end_ts,
-        )
-
-        # Group by path.
-        by_path: dict[str, list[tuple[float, int]]] = {}
-        for row in dir_rows:
-            if _complete(row):
-                by_path.setdefault(row["path"], []).append(
-                    (row["ts"], int(row["size_bytes"]))
-                )
-
-        # Pre-fetch disk_samples to build a mountpoint → path mapping.
-        disk_rows = store.rows(
-            "disk_samples",
-            since=window.start_ts,
-            until=window.end_ts,
-        )
-        # Build set of known mountpoints (sorted longest-first for prefix matching).
-        mountpoints = sorted(
-            {row["mountpoint"] for row in disk_rows},
-            key=lambda m: len(m),
-            reverse=True,
-        )
-
         findings: list[Finding] = []
 
-        for path, series in by_path.items():
+        for path, (mountpoint, series) in _growth_series(store, window).items():
             if len(series) < 2:
                 continue
 
-            series.sort(key=lambda x: x[0])
             t_start, size_start = series[0]
             t_end, size_end = series[-1]
 
@@ -735,13 +707,6 @@ class DiskGrowthRule(Rule):
                 if daily_growth >= self.threshold_bytes_per_day * self.warn_multiplier
                 else Severity.INFO
             )
-
-            # Find the mount-point that contains this path (longest prefix match).
-            mountpoint: str | None = None
-            for mp in mountpoints:
-                if path == mp or path.startswith(mp.rstrip("/") + "/"):
-                    mountpoint = mp
-                    break
 
             threshold_mb = self.threshold_bytes_per_day / MiB
             evidence = {
@@ -784,6 +749,40 @@ class DiskGrowthRule(Rule):
             )
 
         return findings
+
+
+def _growth_series(
+    store: "Storage", window: Window
+) -> dict[str, tuple[Optional[str], list[tuple[float, int]]]]:
+    """Each watched path's mount point and complete scans, ``(ts, bytes)`` by time.
+
+    The mount point is the longest one in ``disk_samples`` that holds the path.
+    Only the scans of the filesystem it has now are kept: those before it was
+    first seen there, while disks were already being recorded, saw the empty
+    mount point or another medium.
+    """
+    rows_of: dict[str, list] = {}
+    disk_rows = store.rows("disk_samples", since=window.start_ts, until=window.end_ts)
+    for row in disk_rows:
+        if _has_bytes(row):
+            rows_of.setdefault(row["mountpoint"], []).append(row)
+    since = {}
+    for mount, rows in rows_of.items():
+        first = _one_filesystem(rows)[0]["ts"]
+        since[mount] = first if first > disk_rows[0]["ts"] else window.start_ts
+
+    found: dict[str, tuple[Optional[str], list[tuple[float, int]]]] = {}
+    for row in store.rows("dir_samples", since=window.start_ts, until=window.end_ts):
+        if not _complete(row):
+            continue
+        path = row["path"]
+        if path not in found:
+            holding = [m for m in since if f"{path}/".startswith(m.rstrip("/") + "/")]
+            found[path] = (max(holding, key=len, default=None), [])
+        mount, series = found[path]
+        if mount is None or row["ts"] >= since[mount]:
+            series.append((row["ts"], int(row["size_bytes"])))
+    return found
 
 
 def _complete(row) -> bool:

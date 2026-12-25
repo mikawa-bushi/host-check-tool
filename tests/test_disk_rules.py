@@ -2570,3 +2570,65 @@ class TestReadOnlyMountsCannotFillUp:
         diag = _run(store, "DISK-FULL-01", "DISK-INODE-01", "FS-READONLY-01")
 
         assert [f.rule_id for f in diag.findings] == ["FS-READONLY-01"]
+
+
+class TestGrowthOfAnotherFilesystemUnderThePath:
+    """/mnt/backup is watched; what is mounted there changes during a day."""
+
+    @staticmethod
+    def _day(tmp_path, *media, size_gib, hours=24):
+        store, start = _recording(tmp_path, hours)
+        rows = _flat(
+            start, hours * 60, mountpoint="/", total=100 * _GiB, used=20 * _GiB
+        )
+        _disk(store, rows + _media(start, *media, mountpoint="/mnt/backup"))
+        _dirs(
+            store,
+            [
+                (start + h * _HOUR, "/mnt/backup", int(size_gib(h) * _GiB), 0)
+                for h in range(hours + 1)
+            ],
+        )
+        return _run(store, "DISK-GROWTH-01")
+
+    def test_a_disk_mounted_after_the_first_scan_did_not_grow(self, tmp_path):
+        diag = self._day(
+            tmp_path,
+            (0.1, 24, 1000, lambda h: 410, "backup"),
+            size_gib=lambda h: 400 if h else 0,
+        )
+
+        assert diag.findings == []
+        assert diag.evaluated_rules == ["DISK-GROWTH-01"]
+
+    def test_a_stick_with_more_on_it_than_the_one_before_did_not_grow(self, tmp_path):
+        diag = self._day(
+            tmp_path,
+            (0, 11.5, 64, lambda h: 10, "one"),
+            (11.6, 24, 64, lambda h: 50, "two"),
+            size_gib=lambda h: 10 if h < 11.5 else 50,
+        )
+
+        assert diag.findings == []
+
+    def test_growth_after_the_disk_was_mounted_is_still_reported(self, tmp_path):
+        diag = self._day(
+            tmp_path,
+            (0.1, 24, 1000, lambda h: 410 + h, "backup"),
+            size_gib=lambda h: 400 + h if h else 0,
+        )
+
+        (f,) = diag.findings
+        assert f.subject == "/mnt/backup"
+        assert f.evidence["daily_growth_mb"] == pytest.approx(24 * 1024, rel=0.01)
+
+    def test_scans_of_the_new_disk_under_twelve_hours_wait(self, tmp_path):
+        diag = self._day(
+            tmp_path,
+            (16, 24, 1000, lambda h: 410, "backup"),
+            size_gib=lambda h: 400 if h >= 16 else 0,
+        )
+
+        assert diag.findings == []
+        (waits,) = diag.skipped_rules
+        assert waits.remaining_hours == pytest.approx(4.0, abs=0.1)
