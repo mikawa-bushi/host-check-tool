@@ -167,6 +167,12 @@ def _cpu_singlecore(ev: Evidence) -> str:
     )
 
 
+def _recent(ev: Evidence) -> str:
+    """What a disk forecast rests on when it is the last hours alone."""
+    hours = ev["recent_hours"]
+    return f" (増え方が変わった直近 {hours:g} 時間)" if hours else ""
+
+
 def _disk_full(ev: Evidence) -> str:
     mountpoint = ev["mountpoint"]
     days = ev["days_left"]
@@ -181,7 +187,7 @@ def _disk_full(ev: Evidence) -> str:
     if days is not None:
         growth = ev["daily_growth_bytes"]
         trend = (
-            "disk_samples の used 系列に対する線形外挿: 1日あたり "
+            f"disk_samples の used 系列に対する線形外挿{_recent(ev)}: 1日あたり "
             f"{growth / 1024 / 1024:.0f} MB ({growth / 1024 / 1024 / 1024:.2f} GB/日)"
             " の増加。"
         )
@@ -260,7 +266,7 @@ def _disk_inode(ev: Evidence) -> str:
                 else ""
             ),
             "[根拠] disk_samples の inodes_used / inodes_total (statvfs) の最新値"
-            + ("と線形外挿" if days is not None else "")
+            + (f"と線形外挿{_recent(ev)}" if days is not None else "")
             + f"。警告しきい値は {_inert(ev['warning_pct'])}%。"
             "inode が尽きると容量に空きがあっても「No space left on device」で"
             "新規ファイルを作れません。",

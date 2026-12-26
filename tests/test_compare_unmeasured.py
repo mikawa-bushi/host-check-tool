@@ -239,6 +239,42 @@ class TestPartsTheRuleCouldNotJudge:
         )
         assert (row["verdict"], code) == ("not_evaluable", 3)
 
+    @pytest.mark.parametrize("rule", ["DISK-FULL-01", "DISK-INODE-01"])
+    def test_a_disk_that_went_read_only_is_not_solved(self, tmp_path, rule):
+        """An I/O error remounts it so; nothing was freed."""
+        full = dict(used=96 * _GB, inodes_used=990)
+        code, (row,) = _compare(
+            _recording(tmp_path / "a", _all(_ROOT, _disk(_USB, **full))),
+            _recording(tmp_path / "b", _all(_ROOT, _disk(_USB, read_only=1, **full))),
+            rule,
+        )
+        assert (row["verdict"], code) == ("not_evaluable", 3)
+
+    def test_a_folder_on_a_disk_mounted_late_is_not_solved(self, tmp_path):
+        """Its scans from before saw the empty mount point."""
+
+        def mounted_late(store, start):
+            row = dict(
+                mountpoint=_LOG,
+                total=100 * _GB,
+                used=5 * _GB,
+                inodes_total=1000,
+                inodes_used=10,
+            )
+            store.buffer(
+                "disk_samples",
+                [disk_row(ts=start + i * _HOUR, **row) for i in range(25, _HOURS)],
+            )
+
+        code, rows = _compare(
+            _recording(tmp_path / "a", _all(_ROOT, _OTHER_FOLDER, _GROWING)),
+            _recording(
+                tmp_path / "b", _all(_ROOT, _OTHER_FOLDER, _folder(_LOG), mounted_late)
+            ),
+            "DISK-GROWTH-01",
+        )
+        assert ([r["verdict"] for r in rows], code) == (["not_evaluable"], 3)
+
     def test_a_forecast_not_made_for_one_large_step_is_not_solved(self, tmp_path):
         def growth(daily):
             return lambda store, start: add_disk_series(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import math
+import statistics
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 from ..core import (
@@ -57,7 +58,8 @@ class DiskFullRule(Rule):
     the ``used`` series is extrapolated to that space with
     :func:`~.trend.forecast_full` once the mount's current filesystem covers
     ``min_trend_hours`` of recording.  Rows recorded before ``avail`` existed
-    count usage against ``total``.
+    count usage against ``total``.  A mount that is read-only now is not judged:
+    nothing can fill it.
     """
 
     rule_id = "DISK-FULL-01"
@@ -95,11 +97,10 @@ class DiskFullRule(Rule):
         ).items():
             last = mrows[-1]
             used, total, capacity = last["used"], last["total"], usable_bytes(last)
-            if capacity <= 0:
+            if capacity <= 0 or _column(last, "read_only"):
                 continue
             used_pct = used / capacity * 100.0
             shown_pct = _shown_pct(used_pct, self.warning_pct, self.critical_pct)
-            writable = not _column(last, "read_only")
             forecast, hours = _forecast(
                 mrows, window, "used", capacity, self.min_trend_hours
             )
@@ -108,10 +109,10 @@ class DiskFullRule(Rule):
                 forecast.days_left > self.warning_days or forecast.one_step
             ):
                 forecast = None
-            by_level = writable and used_pct >= self.warning_pct
+            by_level = used_pct >= self.warning_pct
             if not (by_level or forecast):
                 continue
-            critical = (writable and used_pct >= self.critical_pct) or (
+            critical = used_pct >= self.critical_pct or (
                 forecast is not None and forecast.days_left <= self.critical_days
             )
 
@@ -121,6 +122,7 @@ class DiskFullRule(Rule):
                 "also_mounted_at": also_at,
                 "days_left": forecast.days_left if forecast else None,
                 "daily_growth_bytes": forecast.per_day if forecast else None,
+                "recent_hours": forecast.recent_hours if forecast else None,
                 "used_pct": shown_pct,
                 "used_bytes": used,
                 "avail_bytes": free,
@@ -140,7 +142,7 @@ class DiskFullRule(Rule):
             if forecast is not None:
                 parts.append(
                     f"残り {forecast.days_left:.1f}日で満杯"
-                    f" ({forecast.per_day / GiB:.2f} GB/日の増加)"
+                    f" ({forecast.per_day / GiB:.2f} GB/日の増加{_recent(forecast)})"
                 )
 
             findings.append(
@@ -155,7 +157,9 @@ class DiskFullRule(Rule):
                     confidence=(
                         Confidence.HIGH
                         if by_level
-                        else confidence_from_span(hours, len(mrows))
+                        else confidence_from_span(
+                            forecast.recent_hours or hours, len(mrows)
+                        )
                     ),
                 )
             )
@@ -178,6 +182,12 @@ class DiskFullRule(Rule):
         mounts = _current_filesystems(store, window, _has_bytes)
         stepped = _one_step_mounts(self, mounts, window, "used", usable_bytes)
         return _mount_points(mounts, stepped)
+
+
+def _recent(forecast: Forecast) -> str:
+    """The mention that a forecast rests on the last hours alone."""
+    hours = forecast.recent_hours
+    return f"、直近 {hours:g} 時間の傾き" if hours else ""
 
 
 def _shown_pct(value: float, *levels: float) -> float:
@@ -250,8 +260,9 @@ class _Filesystem(NamedTuple):
 
 
 # Bind mounts and the like show one filesystem under several mount points; two
-# are the same when every sample is at the same time with the same size and a
-# usage and free space that differ by no more than a write between two reads.
+# are the same when every sample is at the same time with the same size, no other
+# UUID, and a usage and free space that differ by no more than a write between two
+# reads.
 # The free space is part of it: two filesystems of one size and usage with other
 # reserved space are not one, and the fuller one must not hide behind the other.
 _SAME_FILESYSTEM_USED_BYTES = 16 * MiB
@@ -269,6 +280,7 @@ def _same_filesystem(a: list, b: list) -> bool:
         x["ts"] == y["ts"]
         and x["total"] == y["total"]
         and _column(x, "inodes_total") == _column(y, "inodes_total")
+        and not _other_uuid(_column(x, "fs_uuid"), _column(y, "fs_uuid"))
         and _written_between(x["used"], y["used"])
         and _written_between(_column(x, "avail"), _column(y, "avail"))
         for x, y in zip(a, b)
@@ -327,17 +339,36 @@ def _forecast(
     """The forecast of one filesystem's *column* series, and the hours it covers.
 
     None unless *rows* cover *min_hours* of recording: a stick filled for a
-    few minutes, or one large copy in an hour, is not a trend.
+    few minutes, or one large copy in an hour, is not a trend.  None too for one
+    that is read-only now: it cannot fill up.
     """
     hours = _recorded_hours(rows, window)
-    if not covers(hours, min_hours):
+    if _column(rows[-1], "read_only") or not covers(hours, min_hours):
         return None, hours
     series = [(r["ts"], float(r[column])) for r in rows]
-    return forecast_full(series, capacity, min_points=3), hours
+    return forecast_full(series, capacity, min_points=3, min_hours=min_hours), hours
+
+
+# A step between two rows of a mount over this many times the usual step around
+# it is time the mount was away (a stick that was unplugged).  The usual step is
+# the median of this many on each side, as ``disk_interval`` may change.
+_AWAY_FACTOR = 3.0
+_NEARBY_STEPS = 8
 
 
 def _recorded_hours(rows: list, window: Window) -> float:
-    return window.observed_hours_between(rows[0]["ts"], rows[-1]["ts"])
+    """The hours recorded with the mount there, from its first row to its last."""
+    stamps = [r["ts"] for r in rows]
+    hours = window.observed_hours_between(stamps[0], stamps[-1])
+    steps = [b - a for a, b in zip(stamps, stamps[1:])]
+    usual = statistics.median(steps) if steps else 0.0
+    for i, step in enumerate(steps):
+        if step > _AWAY_FACTOR * usual:
+            nearby = steps[max(0, i - _NEARBY_STEPS) : i]
+            nearby += steps[i + 1 : i + 1 + _NEARBY_STEPS]
+            if step > _AWAY_FACTOR * statistics.median(nearby):
+                hours -= window.observed_hours_between(stamps[i], stamps[i + 1])
+    return hours
 
 
 _FORECAST_PART = "残り日数の予測"
@@ -352,9 +383,12 @@ def _forecast_pending(
 
     Each says how many more hours the mount's current filesystem needs.  The
     usage level is judged whatever the recording, so only the forecast waits.
+    A read-only mount has none to wait for.
     """
     pending = []
     for mount, fs in mounts.items():
+        if _column(fs.rows[-1], "read_only"):
+            continue
         hours = _recorded_hours(fs.rows, window)
         if not covers(hours, rule.min_trend_hours):
             pending.append(
@@ -395,11 +429,14 @@ def _one_step_mounts(
 
 
 def _mount_points(mounts: dict[str, _Filesystem], left_out: list[str]) -> set[str]:
-    """Every mount point of *mounts* but those of the *left_out* filesystems."""
+    """Every mount point of *mounts* but those of the *left_out* filesystems.
+
+    Nor those that are read-only now, which no rule about filling up judges.
+    """
     return {
         point
         for mount, fs in mounts.items()
-        if mount not in left_out
+        if mount not in left_out and not _column(fs.rows[-1], "read_only")
         for point in (mount, *fs.also_at)
     }
 
@@ -608,7 +645,9 @@ class DiskGrowthRule(Rule):
     Computes the daily growth rate per ``path`` as ``(last - first) / days``
     over the complete scans: a scan cut short by its time budget
     (``is_estimate``) counted only part of the directory.  A window whose scans
-    were all cut short is not evaluated.
+    were all cut short is not evaluated.  Scans from before the path's mount
+    point got the filesystem it has now (a disk mounted later, another stick)
+    measured something else and are left out.
     Fires INFO when the rate exceeds the threshold; escalates to WARNING when
     the rate exceeds twice the threshold.  When the directory lies on the
     same mount-point as a DISK-FULL-01 finding the engine will fold this
@@ -669,15 +708,11 @@ class DiskGrowthRule(Rule):
 
     def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
         """The directories whose complete scans span long enough for a daily rate."""
-        rows = store.rows("dir_samples", since=window.start_ts, until=window.end_ts)
-        stamps: dict[str, list[float]] = {}
-        for row in rows:
-            if _complete(row):
-                stamps.setdefault(row["path"], []).append(row["ts"])
+        shortest = _DISK_GROWTH_MIN_SPAN_HOURS * 3600.0
         return {
             path
-            for path, ts in stamps.items()
-            if (max(ts) - min(ts)) / 3600.0 >= _DISK_GROWTH_MIN_SPAN_HOURS
+            for path, (_, series) in _growth_series(store, window).items()
+            if series and series[-1][0] - series[0][0] >= shortest
         }
 
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
@@ -686,53 +721,23 @@ class DiskGrowthRule(Rule):
         The scans of a recording of 12 hours span less: the first is at its
         start and the last up to one scan interval before its end.
         """
-        stamps: dict[str, list[float]] = {}
-        for row in store.rows(
-            "dir_samples", since=window.start_ts, until=window.end_ts
-        ):
-            if _complete(row):
-                stamps.setdefault(row["path"], []).append(row["ts"])
-        spans = [max(ts) - min(ts) for ts in stamps.values() if len(ts) >= 2]
+        spans = [
+            series[-1][0] - series[0][0]
+            for _, series in _growth_series(store, window).values()
+            if len(series) >= 2
+        ]
         if not spans:
             return 0.0
         return max(0.0, _DISK_GROWTH_MIN_SPAN_HOURS - max(spans) / 3600.0)
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run DISK-GROWTH-01 against the observation window."""
-        dir_rows = store.rows(
-            "dir_samples",
-            since=window.start_ts,
-            until=window.end_ts,
-        )
-
-        # Group by path.
-        by_path: dict[str, list[tuple[float, int]]] = {}
-        for row in dir_rows:
-            if _complete(row):
-                by_path.setdefault(row["path"], []).append(
-                    (row["ts"], int(row["size_bytes"]))
-                )
-
-        # Pre-fetch disk_samples to build a mountpoint → path mapping.
-        disk_rows = store.rows(
-            "disk_samples",
-            since=window.start_ts,
-            until=window.end_ts,
-        )
-        # Build set of known mountpoints (sorted longest-first for prefix matching).
-        mountpoints = sorted(
-            {row["mountpoint"] for row in disk_rows},
-            key=lambda m: len(m),
-            reverse=True,
-        )
-
         findings: list[Finding] = []
 
-        for path, series in by_path.items():
+        for path, (mountpoint, series) in _growth_series(store, window).items():
             if len(series) < 2:
                 continue
 
-            series.sort(key=lambda x: x[0])
             t_start, size_start = series[0]
             t_end, size_end = series[-1]
 
@@ -754,13 +759,6 @@ class DiskGrowthRule(Rule):
                 if daily_growth >= self.threshold_bytes_per_day * self.warn_multiplier
                 else Severity.INFO
             )
-
-            # Find the mount-point that contains this path (longest prefix match).
-            mountpoint: str | None = None
-            for mp in mountpoints:
-                if path == mp or path.startswith(mp.rstrip("/") + "/"):
-                    mountpoint = mp
-                    break
 
             threshold_mb = self.threshold_bytes_per_day / MiB
             evidence = {
@@ -803,6 +801,40 @@ class DiskGrowthRule(Rule):
             )
 
         return findings
+
+
+def _growth_series(
+    store: "Storage", window: Window
+) -> dict[str, tuple[Optional[str], list[tuple[float, int]]]]:
+    """Each watched path's mount point and complete scans, ``(ts, bytes)`` by time.
+
+    The mount point is the longest one in ``disk_samples`` that holds the path.
+    Only the scans of the filesystem it has now are kept: those before it was
+    first seen there, while disks were already being recorded, saw the empty
+    mount point or another medium.
+    """
+    rows_of: dict[str, list] = {}
+    disk_rows = store.rows("disk_samples", since=window.start_ts, until=window.end_ts)
+    for row in disk_rows:
+        if _has_bytes(row):
+            rows_of.setdefault(row["mountpoint"], []).append(row)
+    since = {}
+    for mount, rows in rows_of.items():
+        first = _one_filesystem(rows)[0]["ts"]
+        since[mount] = first if first > disk_rows[0]["ts"] else window.start_ts
+
+    found: dict[str, tuple[Optional[str], list[tuple[float, int]]]] = {}
+    for row in store.rows("dir_samples", since=window.start_ts, until=window.end_ts):
+        if not _complete(row):
+            continue
+        path = row["path"]
+        if path not in found:
+            holding = [m for m in since if f"{path}/".startswith(m.rstrip("/") + "/")]
+            found[path] = (max(holding, key=len, default=None), [])
+        mount, series = found[path]
+        if mount is None or row["ts"] >= since[mount]:
+            series.append((row["ts"], int(row["size_bytes"])))
+    return found
 
 
 def _complete(row) -> bool:
@@ -950,7 +982,8 @@ class DiskInodeRule(Rule):
     filesystem's inode table long before its bytes run out.  Byte-based
     DISK-FULL-01 cannot see that, so this rule checks the latest inode usage
     per mount-point and extrapolates its growth like DISK-FULL-01 does, from
-    ``min_trend_hours`` of the mount's current filesystem.
+    ``min_trend_hours`` of the mount's current filesystem.  A read-only mount
+    takes no new file, so it is not judged.
     Filesystems without a fixed inode table (btrfs) record NULL and are skipped.
     """
 
@@ -997,6 +1030,8 @@ class DiskInodeRule(Rule):
             store, window, _has_inodes
         ).items():
             last = mrows[-1]
+            if _column(last, "read_only"):
+                continue
             total, used = last["inodes_total"], last["inodes_used"]
             used_pct = used / total * 100.0
             forecast, _ = _forecast(
@@ -1013,7 +1048,8 @@ class DiskInodeRule(Rule):
             critical = used_pct >= self.critical_pct or (
                 days_left is not None and days_left <= self.critical_days
             )
-            bytes_pct = last["used"] / last["total"] * 100.0 if last["total"] else None
+            capacity = usable_bytes(last) if _has_bytes(last) else 0
+            bytes_pct = last["used"] / capacity * 100.0 if capacity > 0 else None
             shown_pct = _shown_pct(used_pct, self.warning_pct, self.critical_pct)
             evidence = {
                 "mountpoint": mountpoint,
@@ -1027,11 +1063,16 @@ class DiskInodeRule(Rule):
                     else None
                 ),
                 "days_left": days_left,
+                "recent_hours": forecast.recent_hours if forecast else None,
                 "warning_pct": self.warning_pct,
             }
             summary = (
                 f"{mountpoint}: inode 使用率 {shown_pct:.1f}%"
-                + (f" (約 {days_left:.1f}日で枯渇)" if days_left is not None else "")
+                + (
+                    f" (約 {days_left:.1f}日で枯渇{_recent(forecast)})"
+                    if forecast is not None
+                    else ""
+                )
                 + _also(also_at)
             )
             findings.append(

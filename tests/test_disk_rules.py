@@ -2396,7 +2396,7 @@ class TestGrowthThatGoesOnIsNotOneStep:
 
         (f,) = _found(diag, "DISK-FULL-01")
         assert f.severity is Severity.CRITICAL
-        assert f.evidence["days_left"] == pytest.approx(3.4, abs=0.3)
+        assert f.evidence["days_left"] == pytest.approx(60 / 240, abs=0.1)
 
     def test_growth_that_goes_on_after_a_large_step_is_a_trend(self, tmp_path):
         diag = self._used(
@@ -2532,3 +2532,313 @@ class TestRowsWithoutUsedBytes:
         (f,) = _found(diag, "DISK-FULL-01")
         assert f.severity is Severity.CRITICAL
         assert f.evidence["used_pct"] == 96.0
+
+
+class TestGrowthThatBeganRecently:
+    """A week of a 200 GiB disk that is told by its last hours, not by the week."""
+
+    @staticmethod
+    def _week(tmp_path, used_gib, *, hours=168, overrides=None, cut=None):
+        store, start = _recording(tmp_path, hours)
+        _disk(
+            store,
+            [
+                {
+                    "ts": start + m * 60,
+                    "mountpoint": "/",
+                    "total": 200 * _GiB,
+                    "used": int(used_gib(m / 60) * _GiB),
+                    "inodes_total": 200_000,
+                    "inodes_used": int(used_gib(m / 60) * 1000),
+                    "read_only": 0,
+                }
+                for m in range(0, hours * 60 + 1, 5)
+                if cut is None or not cut(m / 60)
+            ],
+        )
+        return _run(store, "DISK-FULL-01", "DISK-INODE-01", overrides=overrides)
+
+    @pytest.mark.parametrize("since", [6, 9, 15, 24, 40, 72])
+    def test_the_days_left_are_those_of_the_growth_now(self, tmp_path, since):
+        diag = self._week(
+            tmp_path, lambda h: 100 + 60 * max(0.0, h - (168 - since)) / since
+        )
+
+        true_days = 40 / 60 * since / 24
+        for rule_id in ("DISK-FULL-01", "DISK-INODE-01"):
+            (f,) = _found(diag, rule_id)
+            assert f.severity is Severity.CRITICAL
+            assert f.evidence["days_left"] == pytest.approx(true_days, rel=0.35)
+            assert f"直近 {f.evidence['recent_hours']:g} 時間" in f.summary
+            assert f"直近 {f.evidence['recent_hours']:g} 時間" in f.proposal
+
+    def test_a_disk_cleaned_up_before_the_growth_began_is_forecast_too(self, tmp_path):
+        diag = self._week(
+            tmp_path,
+            lambda h: 150 - (50 if h >= 72 else 0) + 5 * max(0.0, h - 156),
+        )
+
+        (f,) = _found(diag, "DISK-FULL-01")
+        assert f.evidence["days_left"] == pytest.approx(40 / 120, rel=0.1)
+
+    def test_a_job_that_adds_as_much_every_night_is_judged_by_all_the_days(
+        self, tmp_path
+    ):
+        """3 GiB from 0:00 to 8:00 each day, looked at when tonight's has ended."""
+        diag = self._week(
+            tmp_path,
+            lambda h: 100 + 3 * (h // 24 + min(1.0, h % 24 / 8)),
+            hours=176,
+        )
+
+        (f,) = _found(diag, "DISK-FULL-01")
+        assert f.evidence["days_left"] == pytest.approx(76 / 3, rel=0.1)
+        assert f.evidence["recent_hours"] is None
+        assert "直近" not in f.summary
+
+    def test_a_log_rotated_every_day_is_not_a_disk_that_fills(self, tmp_path):
+        diag = self._week(tmp_path, lambda h: 100 + 40 * (h % 24) / 24, hours=167)
+
+        assert diag.findings == []
+
+    def test_what_was_written_while_nothing_was_recorded_is_not_growth_now(
+        self, tmp_path
+    ):
+        diag = self._week(
+            tmp_path,
+            lambda h: 100 + (20 if h >= 165 else 0),
+            cut=lambda h: 162.5 < h < 167.5,
+        )
+
+        assert diag.findings == []
+
+    def test_a_longer_min_trend_hours_leaves_the_last_hours_out(self, tmp_path):
+        diag = self._week(
+            tmp_path,
+            lambda h: 100 + 5 * max(0.0, h - 156),
+            overrides={"DISK-FULL-01": {"min_trend_hours": 48}},
+        )
+
+        (full,) = _found(diag, "DISK-FULL-01")
+        (inodes,) = _found(diag, "DISK-INODE-01")
+        assert "直近" not in full.summary
+        assert "直近 12 時間" in inodes.summary
+
+
+class TestReadOnlyMountsCannotFillUp:
+    @staticmethod
+    def _rows(start, hours, *, read_only_from, used_gib):
+        return [
+            {
+                "ts": start + m * 60,
+                "mountpoint": "/media/disc",
+                "total": 100 * _GiB,
+                "used": int(used_gib(m / 60) * _GiB),
+                "avail": 100 * _GiB - int(used_gib(m / 60) * _GiB),
+                "inodes_total": 1000,
+                "inodes_used": int(used_gib(m / 60) * 10),
+                "read_only": int(m >= read_only_from * 60),
+            }
+            for m in range(hours * 60 + 1)
+        ]
+
+    def test_a_disc_without_a_free_inode_is_no_problem(self, tmp_path):
+        store, start = _recording(tmp_path, 2)
+        _disk(store, self._rows(start, 2, read_only_from=0, used_gib=lambda h: 100))
+        store.close()
+
+        out = _check(store.path, only="DISK-INODE-01,DISK-FULL-01")
+
+        assert "診断: 問題は見つかりませんでした" in out
+        assert "未評価" not in out
+
+    def test_a_disk_that_turned_read_only_has_no_days_left(self, tmp_path):
+        store, start = _recording(tmp_path, 24)
+        _disk(
+            store, self._rows(start, 24, read_only_from=20, used_gib=lambda h: 40 + h)
+        )
+
+        diag = _run(store, "DISK-FULL-01", "DISK-INODE-01", "FS-READONLY-01")
+
+        assert [f.rule_id for f in diag.findings] == ["FS-READONLY-01"]
+
+
+class TestGrowthOfAnotherFilesystemUnderThePath:
+    """/mnt/backup is watched; what is mounted there changes during a day."""
+
+    @staticmethod
+    def _day(tmp_path, *media, size_gib, hours=24):
+        store, start = _recording(tmp_path, hours)
+        rows = _flat(
+            start, hours * 60, mountpoint="/", total=100 * _GiB, used=20 * _GiB
+        )
+        _disk(store, rows + _media(start, *media, mountpoint="/mnt/backup"))
+        _dirs(
+            store,
+            [
+                (start + h * _HOUR, "/mnt/backup", int(size_gib(h) * _GiB), 0)
+                for h in range(hours + 1)
+            ],
+        )
+        return _run(store, "DISK-GROWTH-01")
+
+    def test_a_disk_mounted_after_the_first_scan_did_not_grow(self, tmp_path):
+        diag = self._day(
+            tmp_path,
+            (0.1, 24, 1000, lambda h: 410, "backup"),
+            size_gib=lambda h: 400 if h else 0,
+        )
+
+        assert diag.findings == []
+        assert diag.evaluated_rules == ["DISK-GROWTH-01"]
+
+    def test_a_stick_with_more_on_it_than_the_one_before_did_not_grow(self, tmp_path):
+        diag = self._day(
+            tmp_path,
+            (0, 11.5, 64, lambda h: 10, "one"),
+            (11.6, 24, 64, lambda h: 50, "two"),
+            size_gib=lambda h: 10 if h < 11.5 else 50,
+        )
+
+        assert diag.findings == []
+
+    def test_growth_after_the_disk_was_mounted_is_still_reported(self, tmp_path):
+        diag = self._day(
+            tmp_path,
+            (0.1, 24, 1000, lambda h: 410 + h, "backup"),
+            size_gib=lambda h: 400 + h if h else 0,
+        )
+
+        (f,) = diag.findings
+        assert f.subject == "/mnt/backup"
+        assert f.evidence["daily_growth_mb"] == pytest.approx(24 * 1024, rel=0.01)
+
+    def test_scans_of_the_new_disk_under_twelve_hours_wait(self, tmp_path):
+        diag = self._day(
+            tmp_path,
+            (16, 24, 1000, lambda h: 410, "backup"),
+            size_gib=lambda h: 400 if h >= 16 else 0,
+        )
+
+        assert diag.findings == []
+        (waits,) = diag.skipped_rules
+        assert waits.remaining_hours == pytest.approx(4.0, abs=0.1)
+
+
+class TestTimeAMediumWasUnplugged:
+    @staticmethod
+    def _stick(start, hours, used_gib, *, plugged):
+        return _grown(
+            start,
+            64,
+            lambda m: used_gib(m / 60),
+            hours=hours,
+            mountpoint="/media/usb",
+            cut=[
+                (int(a * 60), int(b * 60))
+                for (_, a), (b, _) in zip(plugged, plugged[1:])
+            ],
+        )
+
+    def test_it_does_not_count_towards_the_six_hours(self, tmp_path):
+        store, start = _recording(tmp_path, 9)
+        _disk(
+            store,
+            self._stick(
+                start,
+                8.1,
+                lambda h: 20 if h < 8.05 else 30,
+                plugged=[(0, 0.1), (8, 8.1)],
+            ),
+        )
+
+        diag = _run(store, "DISK-FULL-01")
+
+        assert diag.findings == []
+        assert _pending(diag) == {
+            ("DISK-FULL-01", "/media/usb"): pytest.approx(5.8, abs=0.1)
+        }
+
+    def test_a_stick_that_fills_whenever_it_is_plugged_in_is_forecast(self, tmp_path):
+        store, start = _recording(tmp_path, 60)
+        _disk(
+            store,
+            self._stick(
+                start,
+                60,
+                lambda h: 10 + h / 2,
+                plugged=[(0, 4), (24, 28), (48, 60)],
+            ),
+        )
+
+        (f,) = _found(_run(store, "DISK-FULL-01"), "DISK-FULL-01")
+
+        assert f.evidence["days_left"] == pytest.approx(2.0, rel=0.05)
+
+    def test_a_pc_that_is_off_at_night_keeps_its_forecast(self, tmp_path):
+        """Three hours a day on four days: twelve hours recorded."""
+        store = make_db(tmp_path, hours=75)
+        _recordings.append(store)
+        start = time.time() - 75 * _HOUR - 120
+        days = [(24 * d, 24 * d + 3) for d in range(4)]
+        for on, off in days:
+            add_sys_baseline(
+                store, hours=off - on + 1 / 60, start_ts=start + on * _HOUR
+            )
+        _disk(store, self._stick(start, 75, lambda h: 30 + h / 5, plugged=days))
+
+        diag = _run(store, "DISK-FULL-01")
+
+        (f,) = _found(diag, "DISK-FULL-01")
+        assert diag.quality.span_hours == pytest.approx(12, abs=0.1)
+        assert f.evidence["days_left"] == pytest.approx(19 / 4.8, rel=0.05)
+        assert _pending(diag) == {}
+
+    def test_a_slower_disk_interval_later_on_is_not_an_absence(self, tmp_path):
+        store, start = _recording(tmp_path, 24)
+        rows = _steady(start, 24, gb_h=1)
+        _disk(store, rows[:180] + rows[180::60])
+
+        (f,) = _found(_run(store, "DISK-FULL-01"), "DISK-FULL-01")
+
+        assert f.evidence["days_left"] == pytest.approx(56 / 24, rel=0.05)
+
+
+class TestTwoDisksThatLookAlike:
+    def test_disks_with_their_own_uuids_are_two_findings(self, tmp_path):
+        store, start = _recording(tmp_path, 2)
+        for mount, uuid in (("/mnt/a", "AAAA"), ("/mnt/b", "BBBB")):
+            _disk(
+                store,
+                _media(start, (0, 2, 1000, lambda h: 960, uuid), mountpoint=mount),
+            )
+
+        found = _found(_run(store, "DISK-FULL-01"), "DISK-FULL-01")
+
+        assert sorted(f.subject for f in found) == ["/mnt/a", "/mnt/b"]
+        assert all("同じファイルシステム" not in f.summary for f in found)
+
+
+class TestTheByteUsageBesideAnInodeFinding:
+    def test_it_is_the_usage_disk_full_reports(self, tmp_path):
+        store, start = _recording(tmp_path, 1)
+        _disk(
+            store,
+            _flat(
+                start,
+                60,
+                mountpoint="/",
+                total=100 * _GiB,
+                used=94 * _GiB,
+                avail=_GiB,
+                inodes_total=1000,
+                inodes_used=960,
+                read_only=0,
+            ),
+        )
+
+        diag = _run(store, "DISK-FULL-01", "DISK-INODE-01")
+
+        (full,) = _found(diag, "DISK-FULL-01")
+        (inodes,) = _found(diag, "DISK-INODE-01")
+        assert inodes.evidence["bytes_used_pct"] == full.evidence["used_pct"] == 98.9

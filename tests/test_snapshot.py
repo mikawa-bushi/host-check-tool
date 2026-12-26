@@ -67,11 +67,48 @@ class TestChecks:
         monkeypatch.setattr(disk_mod, "_inode_usage", lambda mp: inodes[mp])
         st = _statuses(snap._check_disks(ProcdiagConfig()))
         assert st == {
-            "disk:/": "critical",
+            "disk:/": "ok",  # nothing can be written to it, full or not
             "inode:/": "ok",
             "ro:/": "critical",
             f"disk:{data}": "ok",
             f"inode:{data}": "warning",
+        }
+
+    @staticmethod
+    def _full_disc(monkeypatch, tmp_path, *others):
+        disc = tmp_path / "disc"
+        disc.mkdir()
+        parts = [_Part("/dev/sr0", str(disc), "udf", "ro,relatime"), *others]
+        monkeypatch.setattr(snap.psutil, "disk_partitions", lambda all=False: parts)
+        monkeypatch.setattr(
+            snap.psutil, "disk_usage", lambda mp: _Usage(100, 100, 0, 100.0)
+        )
+        import procdiag.samplers.disk as disk_mod
+
+        monkeypatch.setattr(disk_mod, "_inode_usage", lambda mp: (1040, 1040))
+        return str(disc), snap._check_disks(ProcdiagConfig())
+
+    def test_a_disc_that_is_full_by_design_is_no_problem(self, monkeypatch, tmp_path):
+        disc, items = self._full_disc(monkeypatch, tmp_path)
+
+        assert _statuses(items) == {
+            f"disk:{disc}": "ok",
+            f"inode:{disc}": "ok",
+            f"ro:{disc}": "info",
+        }
+        assert items[0].detail.startswith("100% 使用")
+        assert items[0].hint == ""
+
+    def test_a_full_disk_listed_by_its_read_only_bind_mount_is_critical(
+        self, monkeypatch, tmp_path
+    ):
+        writable = _Part("/dev/sr0", str(tmp_path), "ext4", "rw,relatime")
+        disc, items = self._full_disc(monkeypatch, tmp_path, writable)
+
+        assert _statuses(items) == {
+            f"disk:{disc}": "critical",
+            f"inode:{disc}": "critical",
+            f"ro:{disc}": "info",
         }
 
     def test_a_bind_mounted_file_is_not_a_disk(self, monkeypatch, tmp_path):

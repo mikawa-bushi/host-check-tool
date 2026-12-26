@@ -1175,8 +1175,9 @@ def test_new_rule_proposals_have_five_sections(tmp_path):
     store = make_db(tmp_path)
     now = time.time()
     add_sys_baseline(store, hours=1.0)
-    _disk(store, now - 120, "/", inodes_total=100, inodes_used=99, read_only=0)
-    _disk(store, now - 60, "/", inodes_total=100, inodes_used=99, read_only=1)
+    _disk(store, now - 120, "/", inodes_total=100, inodes_used=9, read_only=0)
+    _disk(store, now - 60, "/", inodes_total=100, inodes_used=9, read_only=1)
+    _disk(store, now - 60, "/srv", inodes_total=100, inodes_used=99, read_only=0)
     for i in range(2):
         _svc(store, now - 600 + i * 60, "x.service", "restart", 2, "exit-code")
     store.buffer("kernel_events", [(now - 300, "fs_error", "EXT4-fs error")])
