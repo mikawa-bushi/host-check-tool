@@ -821,7 +821,9 @@ class TestOwnColourCodes:
                 "{}",
                 Period(None, None),
                 Evaluated(
-                    Window(0.0, 3600.0), 1.0, Diagnosis(findings=[], healthy=True)
+                    Window(0.0, 3600.0),
+                    (0.0, 3600.0),
+                    Diagnosis(findings=[], healthy=True),
                 ),
             )
 

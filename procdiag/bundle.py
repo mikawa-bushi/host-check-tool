@@ -88,6 +88,7 @@ def create_bundle(
     snapshot_sample_sec: float = 1.0,
 ) -> BundleResult:
     """Write the bundle and return where it went (see the module docstring)."""
+    from .compare import period_notes
     from .diagnosis import Engine
     from .doctor import run_doctor
     from .report import build_charts, render_html, render_json
@@ -118,6 +119,7 @@ def create_bundle(
             result.cmdline_redacted = not keep_cmdline
             with Storage(db_copy, read_only=True) as store:
                 diag = Engine(config).run(store)
+                diag.quality.notes.extend(period_notes(store, diag, chosen=False))
                 shown = diag.window
                 charts = build_charts(
                     store,

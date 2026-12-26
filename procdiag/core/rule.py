@@ -152,6 +152,16 @@ class Rule:
         """
         return ()
 
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """What the rule can clear in *window*: the mounts or folders it judged.
+
+        None when the rule looks at the host as a whole.  ``compare`` asks this
+        before it reads the absence of a finding as a problem solved: a disk
+        that is unplugged now has no finding either.  A finding whose evidence
+        has a ``path`` is looked up by that path, any other by its subject.
+        """
+        return None
+
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
         """Hours of further recording the rule needs beyond ``min_observation_hours``.
 

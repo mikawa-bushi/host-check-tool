@@ -8,6 +8,9 @@ budget it widens again once per window (the average then covers the slower
 scans), until the interval reaches ``throttle_max_interval``.  Each 10 minutes
 under budget takes one step back towards the configured interval.
 
+The average is judged once it covers a full window: a single scan that takes 3% of
+a second is not an overhead of 3%.
+
 The first ``BudgetConfig.warmup_sec`` seconds are excluded from the average:
 start-up pays one-off costs (sampler setup, a ``psutil.Process`` object for
 every PID on the first full scan) that say nothing about the steady-state
@@ -132,15 +135,16 @@ class SelfMeter:
             ``factor`` shrank by ``throttle_factor`` (not below 1.0) after 10
             consecutive minutes within budget since the last step.
         ``None``
-            No state change (always during the start-up warm-up); the caller
-            need not act.
+            No state change (always during the start-up warm-up and the first
+            window after it); the caller need not act.
         """
         # Obtain the latest CPU reading (also keeps the differential baseline
         # moving during the warm-up).
         cpu, _rss = self.sample()
         if self._first_update_mono is None:
             self._first_update_mono = mono_now
-        if mono_now - self._first_update_mono < self._cfg.warmup_sec:
+        averaged = mono_now - self._first_update_mono - self._cfg.warmup_sec
+        if averaged < 0:
             return None  # start-up cost is not steady-state overhead
         self._window.append((mono_now, cpu))
 
@@ -149,7 +153,7 @@ class SelfMeter:
         while self._window and self._window[0][0] < cutoff:
             self._window.popleft()
 
-        if not self._window:
+        if averaged < _WINDOW_SEC:
             return None
 
         avg = sum(v for _, v in self._window) / len(self._window)

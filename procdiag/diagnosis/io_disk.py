@@ -173,6 +173,12 @@ class DiskFullRule(Rule):
         stepped = _one_step_mounts(self, mounts, window, "used", usable_bytes)
         return _one_step_notes(self.rule_id, "使用量", stepped)
 
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The mounts measured, less those whose growth is one step."""
+        mounts = _current_filesystems(store, window, _has_bytes)
+        stepped = _one_step_mounts(self, mounts, window, "used", usable_bytes)
+        return _mount_points(mounts, stepped)
+
 
 def _shown_pct(value: float, *levels: float) -> float:
     """*value* to one decimal, cut instead of rounded where rounding reaches a level.
@@ -386,6 +392,16 @@ def _one_step_mounts(
         if forecast and forecast.one_step and forecast.days_left <= rule.warning_days:
             stepped.append(mount)
     return stepped
+
+
+def _mount_points(mounts: dict[str, _Filesystem], left_out: list[str]) -> set[str]:
+    """Every mount point of *mounts* but those of the *left_out* filesystems."""
+    return {
+        point
+        for mount, fs in mounts.items()
+        if mount not in left_out
+        for point in (mount, *fs.also_at)
+    }
 
 
 def _one_step_notes(rule_id: str, what: str, mounts: list[str]) -> tuple[str, ...]:
@@ -651,6 +667,19 @@ class DiskGrowthRule(Rule):
             + "、".join(f"{p} (完了 {done.get(p, 0)} 回)" for p in short),
         )
 
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The directories whose complete scans span long enough for a daily rate."""
+        rows = store.rows("dir_samples", since=window.start_ts, until=window.end_ts)
+        stamps: dict[str, list[float]] = {}
+        for row in rows:
+            if _complete(row):
+                stamps.setdefault(row["path"], []).append(row["ts"])
+        return {
+            path
+            for path, ts in stamps.items()
+            if (max(ts) - min(ts)) / 3600.0 >= _DISK_GROWTH_MIN_SPAN_HOURS
+        }
+
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
         """Hours until some directory's complete scans span 12 hours.
 
@@ -841,6 +870,12 @@ class DiskJournalRule(Rule):
             return ()
         return (f"dir_samples ({self.journal_path_prefix})",)
 
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The paths whose latest size is one: a scan cut short counted only a part."""
+        rows = store.rows("dir_samples", since=window.start_ts, until=window.end_ts)
+        latest = {row["path"]: row for row in rows if row["size_bytes"] is not None}
+        return {path for path, row in latest.items() if _complete(row)}
+
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run DISK-JOURNAL-01 against the observation window."""
         dir_rows = store.rows(
@@ -1026,6 +1061,14 @@ class DiskInodeRule(Rule):
         )
         return _one_step_notes(self.rule_id, "inode 使用数", stepped)
 
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The mounts whose inodes were counted, less those that grew in one step."""
+        mounts = _current_filesystems(store, window, _has_inodes)
+        stepped = _one_step_mounts(
+            self, mounts, window, "inodes_used", lambda r: float(r["inodes_total"])
+        )
+        return _mount_points(mounts, stepped)
+
 
 # ---------------------------------------------------------------------------
 # FS-READONLY-01
@@ -1060,6 +1103,11 @@ class FsReadOnlyRule(Rule):
         "grep ' ro,' /proc/mounts",
         "journalctl -k -b all | grep -iE 'remount|EXT4-fs error|I/O error'",
     ]
+
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The mounts whose read-only flag was recorded."""
+        rows = store.rows("disk_samples", since=window.start_ts, until=window.end_ts)
+        return {row["mountpoint"] for row in rows if row["read_only"] is not None}
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run FS-READONLY-01 against the observation window."""

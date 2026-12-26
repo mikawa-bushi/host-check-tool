@@ -400,6 +400,89 @@ def test_a_nan_interval_in_a_config_file_stops_record_at_start(tmp_path):
     assert not (tmp_path / "p.db").exists()
 
 
+def _config_setting(folder: Path, *lines: str) -> Path:
+    """A config file that builds the config first and then sets values on it."""
+    path = folder / "config.py"
+    path.write_text(
+        "from procdiag.config import *\n"
+        "config = ProcdiagConfig(db_path='p.db')\n" + "\n".join(lines) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.parametrize(
+    "line, field",
+    [
+        ("config.sampling.system_interval = 0", "sampling.system_interval"),
+        ("config.sampling.system_interval = '1s'", "sampling.system_interval"),
+        ("config.retention.raw = '2w'", "retention.raw"),
+        ("config.db_path = ''", "db_path"),
+        ("config.rules.disabled = 'ZOMBIE-01'", "rules.disabled"),
+        ("config.sampling.watch_dirs = ['/var/log']", "sampling.watch_dirs[0]"),
+        ("config.sampling.watch_dirs.append('/var/log')", "sampling.watch_dirs[0]"),
+        ("config.rules.overrides['ZOMBIE-01'] = 5", "rules.overrides['ZOMBIE-01']"),
+        ("config.sampling = None", "sampling"),
+    ],
+)
+def test_a_value_set_after_the_config_is_built_is_checked_too(tmp_path, line, field):
+    config = _config_setting(tmp_path, line)
+    result = CliRunner().invoke(
+        cli, ["record", "--config", str(config), "--duration", "1s"]
+    )
+    assert result.exit_code == 4, result.output
+    assert f"ProcdiagConfig の {field}: " in result.output
+    assert not (tmp_path / "p.db").exists()
+
+
+def test_good_values_set_after_the_config_is_built_are_used(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cfg = load_config(
+        _config_setting(
+            tmp_path,
+            "config.sampling.system_interval = '2.5'",
+            "config.sampling.watch_dirs.append(WatchDir(path='/var/log'))",
+            "config.rules.overrides['ZOMBIE-01'] = {'count_threshold': 5}",
+            "config.db_path = '~/p.db'",
+        )
+    )
+    assert cfg.sampling.system_interval == 2.5
+    assert cfg.sampling.watch_dirs == [WatchDir(path="/var/log")]
+    assert cfg.rules.overrides == {"ZOMBIE-01": {"count_threshold": 5.0}}
+    assert cfg.db_path == str(tmp_path / "home" / "p.db")
+
+
+def test_a_path_object_set_as_db_path_still_works(tmp_path):
+    config = _config_setting(
+        tmp_path, "import pathlib", "config.db_path = pathlib.Path('q.db')"
+    )
+    assert load_config(config).db_path == str(tmp_path / "q.db")
+
+
+@pytest.mark.parametrize(
+    "lines, factor, noticed",
+    [
+        (["config.budget.throttle_factor = 0.5"], 1.1, True),
+        (["config.budget = BudgetConfig(throttle_factor=0.5)"], 1.1, True),
+        (["config.budget.throttle_factor = 2"], 2.0, False),
+        (
+            [
+                "config.budget = BudgetConfig(throttle_factor=0.5)",
+                "config.budget.throttle_factor = 2",
+            ],
+            2.0,
+            False,
+        ),
+    ],
+)
+def test_the_notice_about_the_throttle_factor_fits_the_final_value(
+    tmp_path, lines, factor, noticed
+):
+    budget = load_config(_config_setting(tmp_path, *lines)).budget
+    assert budget.throttle_factor == factor
+    assert (budget.throttle_notice() is not None) is noticed
+
+
 def test_config_module_has_no_other_float_model():
     models = [
         obj
