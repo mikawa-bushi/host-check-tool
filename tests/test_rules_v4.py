@@ -309,6 +309,22 @@ class TestServiceRestart:
         store.flush()
         return {f.subject: f for f in ServiceRestartRule().evaluate(store, _window(10))}
 
+    def test_a_restart_it_could_not_tell_names_both_reasons(self, tmp_path):
+        """LogLevelMax= hides the line from a recorder that reads the journal."""
+        store = make_db(tmp_path)
+        add_sys_baseline(store, hours=2)
+        last = store.conn.execute("SELECT MAX(ts) FROM sys_samples").fetchone()[0]
+        _svc(store, last - 600, "app.service", "restart_maybe_clean", 4, "exit-code")
+        store.flush()
+
+        diag = Engine(ProcdiagConfig()).run(store, only=["SERVICE-RESTART-01"])
+
+        (f,) = diag.findings
+        (basis,) = [x for x in f.proposal.splitlines() if x.startswith("[根拠]")]
+        assert "ジャーナルを読めなかったか" in basis
+        assert "LogLevelMax=" in basis
+        store.close()
+
     def test_crash_loop_warning_failed_and_quiet_units(self, tmp_path):
         store = make_db(tmp_path)
         now = time.time()

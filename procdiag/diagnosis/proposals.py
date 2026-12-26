@@ -10,7 +10,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
-from ..core.util import humanize_bytes, local_minute, neutralize, shell_quote
+from ..core.util import (
+    humanize_bytes,
+    humanize_duration,
+    local_minute,
+    neutralize,
+    shell_quote,
+)
 
 Evidence = Mapping[str, Any]
 
@@ -684,62 +690,38 @@ def _mem_pressure(ev: Evidence) -> str:
 
 
 def _oom_kill(ev: Evidence) -> str:
-    script = ev["script"]
-    pid = ev["pid"]
-    mem_total = ev["mem_total_mb"]
-    lifetime = _inert(ev["lifetime_minutes"])
-    last_rss = _inert(ev["last_rss_mb"])
-    crisis = ev["crisis_indicator"]
-    detected = (
-        "[検出] OOM Killer によるプロセス強制終了を検出 — "
-        + _inert(ev["process_name"])
-        + (f" {_inert(script)}" if script else "")
-        + (f" (PID {_inert(pid)})" if pid is not None else "")
-        + f" が消滅 (最終 RSS {last_rss} MB"
-        + (f" / 推定合計メモリ {_inert(mem_total)} MB" if mem_total is not None else "")
-        + f"、生存期間 {lifetime} 分"
+    in_cgroup = ev.get("cgroup_limit")
+    detected, grounds = (
+        _recorded_kill(ev) if "kernel_line" in ev else _suspected_kill(ev)
     )
-    if "program_lifetime_minutes" in ev:
-        detected += (
-            "、同じプログラムの最初のプロセスから "
-            f"{_inert(ev['program_lifetime_minutes'])} 分"
+    if in_cgroup:
+        lasting = (
+            "[恒久対処] ホスト全体のメモリ不足ではないため、メモリの増設では直りません。"
+            "(1) 上限が処理に対して小さすぎる場合は上げてください (systemd のサービスは "
+            "`MemoryMax`、Docker は `--memory`、Kubernetes は `resources.limits.memory`)。"
+            "(2) 上限が妥当な場合は、プロセスの使うメモリ (ワーカー数・キャッシュ・"
+            "JVM の -Xmx など) を上限に収めてください。(3) メモリリークの疑いがある場合は "
+            "MEM-LEAK-01 の結果も合わせて確認してください。"
         )
-    detected += ")。"
-    if crisis:
-        detected += (
-            f"消滅直前の危機指標: {_inert(crisis)}={_inert(ev['crisis_value'])}。"
+        impact = (
+            "[影響予測] 同じ処理をするたびに上限に達し、強制終了が繰り返される"
+            "可能性があります。その間、サービスの可用性が失われます。"
         )
-    if "kernel_line" in ev:
-        detected += "記録したカーネルログに、この PID を強制終了した行があります (confidence=HIGH)。"
-    elif "journal_line" in ev:
-        detected += "カーネルログ照合: 一致 (confidence=HIGH)。"
-
-    grounds = (
-        "[根拠] proc_samples の最終タイムスタンプが window 終端より "
-        f"{_inert(ev['gap_to_window_end_s'])}秒 早く途絶えており、記録継続中に"
-        "プロセスが消えたことを示す。"
-    )
-    if "kernel_line" in ev:
-        grounds += f"記録したカーネルログ: {_inert(ev['kernel_line'])}"
     else:
-        min_lifetime = f"{ev['min_lifetime_minutes']:g}"
-        grounds += "同じプログラムのプロセスは、その後の記録に 1 つもない (再起動されていない)。"
-        if "program_lifetime_minutes" in ev:
-            grounds += (
-                f"このプロセスの生存期間は {lifetime}分 だが、同じプログラムは最初の"
-                f"プロセスから {_inert(ev['program_lifetime_minutes'])}分 >= "
-                f"{min_lifetime}分 記録されていた長命のプログラムで"
-            )
-        else:
-            grounds += f"生存期間 {lifetime}分 >= {min_lifetime}分 の長命プロセスで"
-        grounds += (
-            f"最終 RSS {last_rss} MB >= メモリ合計の 1%。消滅前後の sys_samples に "
-            f"{_inert(crisis)}={_inert(ev['crisis_value'])} (危機指標) を確認。"
+        lasting = (
+            "[恒久対処] (1) `systemd` の `MemoryMax` でプロセスのメモリ上限を設定し、"
+            "単一プロセスがシステム全体のメモリを枯渇させないようにしてください。"
+            "(2) `OOMScoreAdjust` で重要なプロセスの OOM スコアを下げ (負の値)、"
+            "先に終了させるべきでないプロセスを保護してください。"
+            "(3) スワップ設計を見直し、適切なスワップ領域を確保することで OOM Killer の"
+            "発動を遅らせられます。(4) メモリリークの疑いがある場合は MEM-LEAK-01 の"
+            "結果も合わせて確認してください。"
         )
-    if "journal_line" in ev:
-        grounds += (
-            " journalctl のカーネルログ (過去の起動を含む) に一致行を確認: "
-            f"{_inert(ev['journal_line'])}"
+        impact = (
+            "[影響予測] OOM Kill が再発すると、サービスの可用性が失われます。"
+            "プロセスが頻繁に OOM Kill される場合はシステム全体の安定性が低下し、"
+            "連鎖的な障害につながるリスクがあります。メモリ増設またはワークロードの"
+            "削減が根本対処として必要です。"
         )
     return "\n".join(
         [
@@ -749,19 +731,106 @@ def _oom_kill(ev: Evidence) -> str:
             "確認してください。`dmesg | grep -i 'killed process'` でも同様の情報が"
             "得られます。対象プロセスが自動再起動される設定になっているか確認し、"
             "再起動後も同じプロセスが消えていないか監視してください。",
-            "[恒久対処] (1) `systemd` の `MemoryMax` でプロセスのメモリ上限を設定し、"
-            "単一プロセスがシステム全体のメモリを枯渇させないようにしてください。"
-            "(2) `OOMScoreAdjust` で重要なプロセスの OOM スコアを下げ (負の値)、"
-            "先に終了させるべきでないプロセスを保護してください。"
-            "(3) スワップ設計を見直し、適切なスワップ領域を確保することで OOM Killer の"
-            "発動を遅らせられます。(4) メモリリークの疑いがある場合は MEM-LEAK-01 の"
-            "結果も合わせて確認してください。",
-            "[影響予測] OOM Kill が再発すると、サービスの可用性が失われます。"
-            "プロセスが頻繁に OOM Kill される場合はシステム全体の安定性が低下し、"
-            "連鎖的な障害につながるリスクがあります。メモリ増設またはワークロードの"
-            "削減が根本対処として必要です。",
+            lasting,
+            impact,
         ]
     )
+
+
+def _oom_process(ev: Evidence) -> str:
+    script = ev["script"]
+    return (
+        _inert(ev["process_name"])
+        + (f" {_inert(script)}" if script else "")
+        + f" (PID {_inert(ev['pid'])})"
+    )
+
+
+def _recorded_kill(ev: Evidence) -> tuple[str, str]:
+    """[検出] and [根拠] of a kill the recorded kernel log names."""
+    detected = (
+        f"[検出] カーネルの OOM Killer が {local_minute(ev['killed_at'])} に "
+        f"{_oom_process(ev)} を強制終了しました"
+    )
+    facts = []
+    if ev["last_rss_bytes"]:
+        facts.append(f"最終 RSS {_inert(ev['last_rss_mb'])} MB")
+    if ev["lifetime_minutes"] is not None:
+        facts.append(f"生存期間 {_inert(ev['lifetime_minutes'])} 分")
+    if facts:
+        detected += f" ({'、'.join(facts)})"
+    detected += "。"
+    if ev["cgroup_limit"]:
+        where = f" {_inert(ev['cgroup'])}" if ev["cgroup"] else ""
+        detected += (
+            f"コンテナやサービスのメモリ上限 (cgroup{where}) に達したためで、"
+            "ホスト全体のメモリが尽きたのではありません。"
+        )
+    elif ev["crisis_indicator"]:
+        detected += (
+            "その前後の危機指標: "
+            f"{_inert(ev['crisis_indicator'])}={_inert(ev['crisis_value'])}。"
+        )
+    if "kills_not_shown" in ev:
+        detected += (
+            "記録したカーネルログには、ここに示していない強制終了がほかに "
+            f"{_inert(ev['kills_not_shown'])} 件あります。"
+        )
+    grounds = f"[根拠] 記録したカーネルログ: {_inert(ev['kernel_line'])}"
+    if ev["last_seen"] is None:
+        grounds += (
+            " (直前のプロセスの記録にこの PID はありません。記録の間隔より短い時間で"
+            "終わったか、記録が途切れていた間の強制終了です。名前と RSS は"
+            "カーネルログのものです)"
+        )
+    return detected, grounds
+
+
+def _suspected_kill(ev: Evidence) -> tuple[str, str]:
+    """[検出] and [根拠] of a program that vanished during a memory crisis."""
+    mem_total = ev["mem_total_mb"]
+    lifetime = _inert(ev["lifetime_minutes"])
+    last_rss = _inert(ev["last_rss_mb"])
+    crisis = f"{_inert(ev['crisis_indicator'])}={_inert(ev['crisis_value'])}"
+    detected = (
+        "[検出] OOM Killer によるプロセス強制終了を検出 — "
+        f"{_oom_process(ev)} が消滅 (最終 RSS {last_rss} MB / 推定合計メモリ "
+        f"{_inert(mem_total)} MB、生存期間 {lifetime} 分"
+    )
+    if "program_lifetime_minutes" in ev:
+        detected += (
+            "、同じプログラムの最初のプロセスから "
+            f"{_inert(ev['program_lifetime_minutes'])} 分"
+        )
+    detected += f")。消滅直前の危機指標: {crisis}。"
+    if "journal_line" in ev:
+        detected += "カーネルログ照合: 一致 (confidence=HIGH)。"
+
+    min_lifetime = f"{ev['min_lifetime_minutes']:g}"
+    grounds = (
+        "[根拠] proc_samples の最終タイムスタンプが window 終端より "
+        f"{_inert(ev['gap_to_window_end_s'])}秒 早く途絶えており、記録継続中に"
+        "プロセスが消えたことを示す。"
+        "同じプログラムのプロセスは、その後の記録に 1 つもない (再起動されていない)。"
+    )
+    if "program_lifetime_minutes" in ev:
+        grounds += (
+            f"このプロセスの生存期間は {lifetime}分 だが、同じプログラムは最初の"
+            f"プロセスから {_inert(ev['program_lifetime_minutes'])}分 >= "
+            f"{min_lifetime}分 記録されていた長命のプログラムで"
+        )
+    else:
+        grounds += f"生存期間 {lifetime}分 >= {min_lifetime}分 の長命プロセスで"
+    grounds += (
+        f"最終 RSS {last_rss} MB >= メモリ合計の 1%。消滅前後の sys_samples に "
+        f"{crisis} (危機指標) を確認。"
+    )
+    if "journal_line" in ev:
+        grounds += (
+            " journalctl のカーネルログ (過去の起動を含む) に一致行を確認: "
+            f"{_inert(ev['journal_line'])}"
+        )
+    return detected, grounds
 
 
 def _service_restart(ev: Evidence) -> str:
@@ -808,9 +877,11 @@ def _service_restart(ev: Evidence) -> str:
         )
     if maybe_clean:
         grounds += (
-            f"{_inert(maybe_clean)} 回の再起動は、記録したユーザーがジャーナルを"
-            "読めなかったため見分けられず、異常終了の後として数えました "
-            "(ジャーナルを読むには root または systemd-journal / adm グループが必要)。"
+            f"{_inert(maybe_clean)} 回の再起動は、「Failed with result」の行を"
+            "確かめられず見分けられないため、異常終了の後として数えました (記録した"
+            "ユーザーがジャーナルを読めなかったか、ユニットの LogLevelMax= が warning "
+            "より低くこの行が残らない場合です。ジャーナルを読むには root または "
+            "systemd-journal / adm グループが必要)。"
         )
     if failed_at_start:
         grounds += "最初の確認で既に failed だったのは、それより前に起きた停止です。"
@@ -834,7 +905,8 @@ def _service_restart(ev: Evidence) -> str:
     if maybe_clean:
         stopgap += (
             f"異常終了の記録は `journalctl -u {_shq(unit)} | grep 'Failed with result'`"
-            " で確認できます。"
+            " で確認できます (`LogLevelMax=` が warning より低いユニットでは、この行は"
+            "残りません)。"
         )
     if clean:
         stopgap += (
@@ -868,18 +940,19 @@ def _service_restart(ev: Evidence) -> str:
 def _swap_thrash(ev: Evidence) -> str:
     samples = _inert(ev["thrash_event_count"])
     episodes = _inert(ev["episode_count"])
-    minutes = _inert(ev["duration_minutes"])
+    total = humanize_duration(round(ev["duration_minutes"] * 60))
+    longest = humanize_duration(round(ev["longest_episode_minutes"] * 60))
     return "\n".join(
         [
             f"[検出] スワップスラッシングを検出 — swap_in と swap_out が {samples} "
-            f"サンプルで同時発生し ({episodes} 回、合計 {minutes}分間)、psi_mem_full10 "
+            f"サンプルで同時発生し ({episodes} 回、合計 {total})、psi_mem_full10 "
             f"最大 {_inert(ev['peak_psi_mem_full10'])}%。メモリの内容がスワップと"
             "物理メモリの間で双方向に入れ替わり、システムが著しく低速化しています",
             "[根拠] sys_samples の swap_in > 0 かつ swap_out > 0 かつ psi_mem_full10 > 0"
             f" が同一サンプルで同時発生: {samples} 件。swap_in 累計 "
             f"{_inert(humanize_bytes(ev['swap_in_total_bytes']))}、swap_out 累計 "
             f"{_inert(humanize_bytes(ev['swap_out_total_bytes']))}。発生 {episodes} 回 "
-            f"(最長 {_inert(ev['longest_episode_minutes'])}分間、合計 {minutes}分間)。"
+            f"(最長 {longest}、合計 {total})。"
             "5 分以上空いた発生は別の回として数えています。",
             "[暫定対処] 即座に `free -h` でメモリ残量を確認してください。"
             "`ps -eo pid,comm,rss --sort=-rss | head -10` で最大消費プロセスを特定し、"
