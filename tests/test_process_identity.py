@@ -748,6 +748,9 @@ class TestFindingsNameTheProcess:
             "/usr/bin/python3 /srv/plc@example.com/uploader.py",
             "/usr/bin/python3 /opt/plc/uploader.cfg",
             "/usr/bin/python3 -" + "v" * 161 + " /opt/plc/uploader.py",
+            "/usr/bin/python3 -m plc.recorder --config /etc/plc/uploader.py",
+            "/usr/bin/python3 /usr/bin/recorder --config /etc/plc/uploader.py",
+            "/usr/bin/python3 main.py /etc/plc/uploader.py",
         ],
     )
     def test_no_script_name_unless_it_is_a_plain_script_path(self, tmp_path, cmdline):
@@ -756,6 +759,24 @@ class TestFindingsNameTheProcess:
         (f,) = _findings(store, ["MEM-LEAK-01"])
 
         assert f.summary.startswith("python3 (PID 2102): RSS")
+        store.close()
+
+    @pytest.mark.parametrize(
+        "cmdline",
+        [
+            "/opt/plc/uploader.py",
+            "/bin/sh -c /opt/plc/uploader.py",
+            "/usr/bin/python3 -X dev /opt/plc/uploader.py /etc/plc/other.py",
+            "uv run /opt/plc/uploader.py",
+            "java -cp /opt/lib -jar /opt/plc/uploader.py",
+        ],
+    )
+    def test_the_script_a_command_starts_is_shown(self, tmp_path, cmdline):
+        store = self._uploader(tmp_path, cmdline)
+
+        (f,) = _findings(store, ["MEM-LEAK-01"])
+
+        assert f.summary.startswith("python3 uploader.py (PID 2102): RSS")
         store.close()
 
     def test_digits_of_another_worker_are_not_shown(self, tmp_path):
