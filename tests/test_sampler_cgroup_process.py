@@ -388,6 +388,25 @@ class TestProcessSampler:
         # Both PIDs share one identity ("worker"), so the limit is recorded once.
         assert len(recorded) == 1 and recorded[0][1:] == (1024, 524288)
 
+    def test_a_restart_with_another_fd_limit_is_recorded(self):
+        recorded: list[tuple[int, int]] = []
+        sampler = ProcessSampler(
+            resolve_proc=_ProcStub(),
+            record_fd_limits=lambda _proc_id, *limits: recorded.append(limits),
+        )
+        ctx = _make_ctx()
+        for pid, limits in ((10, (1024, 4096)), (11, (65536, 65536))):
+            proc = _mock_proc(pid)
+            proc.rlimit.return_value = limits
+            with (
+                patch("psutil.pids", return_value=[pid]),
+                patch("psutil.Process", return_value=proc),
+            ):
+                sampler.collect(ctx)
+                sampler.collect(ctx)
+
+        assert recorded == [(1024, 4096), (65536, 65536)]
+
     def test_a_process_whose_identity_cannot_be_registered_costs_only_its_row(self):
         def resolve(name: str, hash12: str, sample: str, ts: float) -> int:
             if name == "broken":
