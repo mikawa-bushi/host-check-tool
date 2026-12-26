@@ -127,6 +127,27 @@ class TestMigrationV4:
         assert diag.errored_rules == []
         assert diag.findings == []
 
+    def test_an_old_db_with_two_disks_of_one_size_shows_the_full_one(self, tmp_path):
+        db = tmp_path / "v3.db"
+        _make_v3_db(db)
+        now = time.time()
+        with sqlite3.connect(db) as conn:
+            conn.executemany(
+                "INSERT INTO disk_samples VALUES (?, ?, 1000, ?)",
+                [
+                    (now - 8 * _HOUR + minute * 60, mount, used)
+                    for minute in range(480)
+                    for mount, used in (("/data1", 980), ("/data2", 100))
+                ],
+            )
+        conn.close()
+        with Storage(db, read_only=True) as store:
+            diag = Engine(ProcdiagConfig()).run(
+                store, only=["DISK-FULL-01"], window=_window(9.0)
+            )
+        assert diag.errored_rules == []
+        assert [f.subject for f in diag.findings] == ["/data1"]
+
 
 # ---------------------------------------------------------------------------
 # DISK-INODE-01 / FS-READONLY-01

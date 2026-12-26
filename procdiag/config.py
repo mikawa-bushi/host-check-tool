@@ -368,11 +368,20 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=_as_text)
 
 
+def _as_declared(kind: Any, value: Any) -> Any:
+    """*value* converted like a field: a dict in it may have been edited in place."""
+    try:
+        return _convert(kind, value)
+    except ValueError:
+        return value
+
+
 def _plain(value: Any) -> Any:
     """*value* as dicts, lists and plain values."""
     if isinstance(value, _Model):
         return {
-            f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)
+            name: _plain(_as_declared(kind, getattr(value, name)))
+            for name, kind in _hints(type(value)).items()
         }
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
