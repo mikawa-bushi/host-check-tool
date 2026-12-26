@@ -60,7 +60,7 @@ _CPU_SINGLECORE_REFERENCE_CPUS: int = 4
 class CpuPeriodicRule(Rule):
     """Detect periodic CPU spike patterns in spike_events.
 
-    Collects timestamps of cpu/storm trigger events and calls
+    Collects timestamps of cpu trigger events and calls
     ``detect_periodicity`` to find daily or hourly recurrence.
     """
 
@@ -91,18 +91,18 @@ class CpuPeriodicRule(Rule):
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run CPU-PERIODIC-01 against the observation window."""
-        # Collect spike event timestamps for cpu and storm triggers.
+        # Not "storm": it stands for many triggers of any type, so nightly I/O
+        # pressure ends in one too.  A storm of CPU triggers starts with cpu rows.
         rows = store.rows(
             "spike_events",
             since=window.start_ts,
             until=window.end_ts,
-            where="trigger_type IN ('cpu', 'storm')",
+            where="trigger_type = 'cpu'",
         )
         if not rows:
             return []
 
         timestamps = [float(row["ts"]) for row in rows]
-        trigger_type = rows[0]["trigger_type"]
         recorded = [
             row["ts_min"]
             for row in store.rows(
@@ -134,7 +134,7 @@ class CpuPeriodicRule(Rule):
             "event_count": len(timestamps),
             "tol_sec": period.tol_sec,
             "tol_minutes": period.tol_sec / 60.0,
-            "trigger_type": trigger_type,
+            "trigger_type": "cpu",
         }
 
         kind_label = "日次" if period.kind == "daily" else "時次"
@@ -399,14 +399,17 @@ class CpuSaturationRule(Rule):
                 until=ep_end + MINUTE,
             )
 
-            # Tally how often each process was a spike culprit in the episode.
-            proc_counts: dict[str, int] = {}
+            # Rank programs by the CPU they used at the spikes, not by how often
+            # they were listed: several idle processes of one name are listed
+            # more often than the one that fills the CPU.
+            cpu_by_name: dict[str, float] = {}
             for row in spike_rows:
                 for culprit in culprits(row["top_processes"], store):
                     name = culprit["name"]
-                    proc_counts[name] = proc_counts.get(name, 0) + 1
+                    used = culprit["cpu_pct"] or 0.0
+                    cpu_by_name[name] = cpu_by_name.get(name, 0.0) + used
 
-            top_procs = sorted(proc_counts, key=lambda k: proc_counts[k], reverse=True)[
+            top_procs = sorted(cpu_by_name, key=lambda k: cpu_by_name[k], reverse=True)[
                 :5
             ]
 

@@ -83,6 +83,17 @@ def _trigger_spikes(start, seconds):
     return spikes
 
 
+def test_nightly_io_pressure_is_not_a_cpu_spike(tmp_path):
+    """Any trigger that re-fires for five minutes ends in a "storm" row."""
+    store = make_db(tmp_path, hours=8 * 24)
+    add_sys_baseline(store, hours=8 * 24, start_ts=_MIDNIGHT_UTC)
+    nights = [_MIDNIGHT_UTC + day * _D + 3 * _H for day in range(8)]
+    add_spike_events(store, "io", [n + 30 * i for n in nights for i in range(10)])
+    add_spike_events(store, "storm", [n + 300 for n in nights])
+
+    assert _run(store) == []
+
+
 class TestHostLocalTime:
     def test_daily_job_is_reported_at_the_local_time_crontab_shows(
         self, tmp_path, host_tz

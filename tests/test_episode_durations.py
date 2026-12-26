@@ -9,11 +9,13 @@ pressure, and a sustained episode keeps its real length and its real culprit.
 from __future__ import annotations
 
 import pytest
-from synth import make_db
+from synth import add_spike_events, make_db
 
 from procdiag.config import ProcdiagConfig
-from procdiag.core import Window
+from procdiag.core import Confidence, Window
 from procdiag.diagnosis import Engine
+from procdiag.diagnosis.proposals import PROPOSALS
+from procdiag.spikes import encode_top_processes
 from procdiag.storage import make_row
 
 _MiB = 1024**2
@@ -554,3 +556,146 @@ class TestSaturationEpisodes:
 
         assert _run(store, "CPU-SATURATION-01") == []
         store.close()
+
+
+class TestRecordingsThatChangeTheirInterval:
+    """The seconds a row stands for are read off the rows around it."""
+
+    @staticmethod
+    def _store(tmp_path, *parts):
+        """*parts* are ``(seconds, interval, is_hot(second))``, one after another."""
+        store = make_db(tmp_path)
+        rows, start = [], _T0
+        for seconds, interval, is_hot in parts:
+            for i in range(0, seconds, interval):
+                psi = 60.0 if is_hot(i) else 1.0
+                rows.append(_sys(start + i, psi_cpu=psi))
+            start += seconds
+        store.buffer("sys_samples", rows)
+        store.flush(reason="synth")
+        return store
+
+    def test_a_slower_part_after_a_long_fast_one_is_judged(self, tmp_path):
+        store = self._store(
+            tmp_path, (5 * 3600, 1, lambda i: False), (3600, 5, lambda i: i >= 1800)
+        )
+
+        (f,) = _run(store, "CPU-SATURATION-01")
+
+        assert f.evidence["duration_minutes"] == 30
+        store.close()
+
+    def test_seconds_in_a_faster_part_after_a_slow_one_are_not_minutes(self, tmp_path):
+        store = self._store(
+            tmp_path,
+            (12 * 3600, 10, lambda i: False),
+            (3600, 1, lambda i: i % 60 < 3),
+        )
+
+        assert _run(store, "CPU-SATURATION-01") == []
+        store.close()
+
+
+def test_the_process_that_fills_the_cpu_is_named_not_the_one_listed_most(tmp_path):
+    store = make_db(tmp_path)
+    _register(store, "ffmpeg", "chrome")
+    store.buffer("sys_samples", [_sys(_T0 + i, psi_cpu=60.0) for i in range(1800)])
+    top = encode_top_processes(
+        [{"ts": _T0, "proc_id": 1, "pid": 9, "cpu_pct": 770.0, "rss": 1}]
+        + [
+            {"ts": _T0, "proc_id": 2, "pid": 20 + i, "cpu_pct": 3.0, "rss": 1}
+            for i in range(6)
+        ]
+    )
+    add_spike_events(store, "cpu", [_T0 + i for i in range(0, 1800, 30)])
+    store.conn.execute("UPDATE spike_events SET top_processes = ?", (top,))
+    store.flush(reason="synth")
+
+    (f,) = _run(store, "CPU-SATURATION-01")
+
+    assert f.subject == "ffmpeg"
+    store.close()
+
+
+class TestIoOfProcessesThatCannotBeRead:
+    """Without root the counters of other users' processes are NULL."""
+
+    @staticmethod
+    def _store(tmp_path, *, service_bytes, own_bytes):
+        store = _io_store(
+            tmp_path,
+            [2400],
+            lambda s, i: 600 <= i < 1800,
+            procs=lambda ts: [
+                _proc(ts, 2, read=None, write=None),
+                _proc(ts, 3, write=own_bytes),
+            ],
+        )
+        store.conn.execute(
+            "INSERT INTO cgroup_registry (cg_id, unit_path, first_seen) "
+            "VALUES (1, '/system.slice/backup.service', ?)",
+            (_T0,),
+        )
+        store.buffer(
+            "cg_samples",
+            [
+                make_row(
+                    "cg_samples",
+                    ts=_T0 + i,
+                    cg_id=1,
+                    cpu_usec_delta=0,
+                    mem_current=0,
+                    mem_swap=0,
+                    pids=1,
+                    io_rbytes_delta=service_bytes,
+                    io_wbytes_delta=0,
+                )
+                for i in range(0, 2400, 10)
+            ],
+        )
+        store.flush(reason="synth")
+        return store
+
+    def test_a_service_that_did_far_more_is_blamed(self, tmp_path):
+        store = self._store(tmp_path, service_bytes=500 * _MiB, own_bytes=20_000)
+
+        (f,) = _run(store, "IO-BOTTLENECK-01")
+
+        assert f.confidence is Confidence.LOW
+        assert f.evidence["top_cg_writers"][0]["unit_path"].endswith("backup.service")
+        assert "特に /system.slice/backup.service の動作" in f.proposal
+        store.close()
+
+    def test_a_readable_process_that_did_the_io_is_still_blamed(self, tmp_path):
+        store = self._store(tmp_path, service_bytes=20_000, own_bytes=50 * _MiB)
+
+        (f,) = _run(store, "IO-BOTTLENECK-01")
+
+        assert f.confidence is Confidence.HIGH
+        assert "特に plc-logger の動作" in f.proposal
+        store.close()
+
+
+def test_the_io_average_includes_the_seconds_below_the_threshold(tmp_path):
+    # 40 s at 60% and 20 s at 1% in each minute.
+    store = _io_store(tmp_path, [2400], lambda s, i: i % 60 < 40)
+
+    (f,) = _run(store, "IO-BOTTLENECK-01")
+
+    assert f.evidence["psi_io_avg"] == pytest.approx(40.3, abs=0.5)
+    store.close()
+
+
+@pytest.mark.parametrize("top, shown", [("python3", True), ("ffmpeg", False)])
+def test_python_advice_is_given_only_when_python_uses_the_most_cpu(top, shown):
+    text = PROPOSALS["CPU-SINGLECORE-01"](
+        {
+            "core_max_pct": 100.0,
+            "cpu_avg_pct": 15.0,
+            "cpu_avg_limit_pct": 50.0,
+            "duration_minutes": 20,
+            "top_processes": [top, "python3" if top != "python3" else "bash"],
+            "has_python_process": True,
+        },
+    )
+    assert ("py-spy" in text) is shown
