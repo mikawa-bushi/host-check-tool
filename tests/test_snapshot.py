@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections import namedtuple
 
 import pytest
 from click.testing import CliRunner
 from shellrun import SHELLS
+from synth import make_db
 
 import procdiag.snapshot as snap
 from procdiag.cli import cli
@@ -287,6 +289,51 @@ class TestChecksThatCannotRun:
         )
         assert items["restarted_units"].status == "info"
         assert "確認できません" in items["restarted_units"].detail
+
+
+class TestRecordingStatus:
+    """「記録状況」 reads what is recorded, not only the raw samples."""
+
+    @staticmethod
+    def _status(tmp_path, *, ages, rollup=False, interval=1.0):
+        """The item for system rows that are *ages* seconds old."""
+        now = time.time()
+        store = make_db(tmp_path)
+        store.set_meta(
+            "config",
+            ProcdiagConfig(sampling={"system_interval": interval}).to_json(),
+        )
+        store.conn.commit()
+        for age in ages:
+            if rollup:
+                store.conn.execute(
+                    "INSERT INTO sys_rollup_1m (ts_min) VALUES (?)", (now - age,)
+                )
+            else:
+                store.conn.execute(
+                    "INSERT INTO sys_samples (ts) VALUES (?)", (now - age,)
+                )
+        store.conn.commit()
+        store.close()
+        cfg = ProcdiagConfig(db_path=str(store.path))
+        (item,) = snap._check_recording(cfg)
+        return item
+
+    def test_a_db_with_only_rollups_is_a_stopped_recording(self, tmp_path):
+        day = 86400.0
+        item = self._status(tmp_path, ages=[9 * day, 5 * day], rollup=True)
+        assert item.status == "info"
+        assert "記録は停止中 (最終記録 5日" in item.detail
+
+    @pytest.mark.parametrize(
+        "interval, age, running",
+        [(1.0, 120, True), (1.0, 400, False), (360.0, 400, True), (360.0, 1500, False)],
+    )
+    def test_running_is_told_by_the_interval_of_the_recording(
+        self, tmp_path, interval, age, running
+    ):
+        item = self._status(tmp_path, ages=[7200, age], interval=interval)
+        assert item.detail.startswith("記録中" if running else "記録は停止中")
 
 
 class TestRunAndCli:

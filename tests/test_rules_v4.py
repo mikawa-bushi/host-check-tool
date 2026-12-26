@@ -127,6 +127,27 @@ class TestMigrationV4:
         assert diag.errored_rules == []
         assert diag.findings == []
 
+    def test_an_old_db_with_two_disks_of_one_size_shows_the_full_one(self, tmp_path):
+        db = tmp_path / "v3.db"
+        _make_v3_db(db)
+        now = time.time()
+        with sqlite3.connect(db) as conn:
+            conn.executemany(
+                "INSERT INTO disk_samples VALUES (?, ?, 1000, ?)",
+                [
+                    (now - 8 * _HOUR + minute * 60, mount, used)
+                    for minute in range(480)
+                    for mount, used in (("/data1", 980), ("/data2", 100))
+                ],
+            )
+        conn.close()
+        with Storage(db, read_only=True) as store:
+            diag = Engine(ProcdiagConfig()).run(
+                store, only=["DISK-FULL-01"], window=_window(9.0)
+            )
+        assert diag.errored_rules == []
+        assert [f.subject for f in diag.findings] == ["/data1"]
+
 
 # ---------------------------------------------------------------------------
 # DISK-INODE-01 / FS-READONLY-01
@@ -308,6 +329,22 @@ class TestServiceRestart:
 
         store.flush()
         return {f.subject: f for f in ServiceRestartRule().evaluate(store, _window(10))}
+
+    def test_a_restart_it_could_not_tell_names_both_reasons(self, tmp_path):
+        """LogLevelMax= hides the line from a recorder that reads the journal."""
+        store = make_db(tmp_path)
+        add_sys_baseline(store, hours=2)
+        last = store.conn.execute("SELECT MAX(ts) FROM sys_samples").fetchone()[0]
+        _svc(store, last - 600, "app.service", "restart_maybe_clean", 4, "exit-code")
+        store.flush()
+
+        diag = Engine(ProcdiagConfig()).run(store, only=["SERVICE-RESTART-01"])
+
+        (f,) = diag.findings
+        (basis,) = [x for x in f.proposal.splitlines() if x.startswith("[根拠]")]
+        assert "ジャーナルを読めなかったか" in basis
+        assert "LogLevelMax=" in basis
+        store.close()
 
     def test_crash_loop_warning_failed_and_quiet_units(self, tmp_path):
         store = make_db(tmp_path)

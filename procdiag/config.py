@@ -296,8 +296,8 @@ class _Model:
         """A field set after the model is built (``config.sampling.x = 2`` in a
         config file) takes the field's type, as the JSON in a recording did in
         procdiag 0.6 (a value of another kind is kept as given); the checks are not
-        run again.  A misspelt name is an error, not a new attribute that nothing
-        reads."""
+        run until :func:`load_config` has the finished config.  A misspelt name is
+        an error, not a new attribute that nothing reads."""
         if not name.startswith("_"):
             fields = [f.name for f in dataclasses.fields(self)]
             if name not in fields:
@@ -368,11 +368,20 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=_as_text)
 
 
+def _as_declared(kind: Any, value: Any) -> Any:
+    """*value* converted like a field: a dict in it may have been edited in place."""
+    try:
+        return _convert(kind, value)
+    except ValueError:
+        return value
+
+
 def _plain(value: Any) -> Any:
     """*value* as dicts, lists and plain values."""
     if isinstance(value, _Model):
         return {
-            f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)
+            name: _plain(_as_declared(kind, getattr(value, name)))
+            for name, kind in _hints(type(value)).items()
         }
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
@@ -486,7 +495,7 @@ class BudgetConfig(_Model):
     def throttle_notice(self) -> Optional[str]:
         """Why ``throttle_factor`` is not what the config file says, or ``None``."""
         written = self._throttle_written
-        if written is None:
+        if written is None or self.throttle_factor != _MIN_THROTTLE_FACTOR:
             return None
         minimum = f"{_MIN_THROTTLE_FACTOR:g}"
         if not math.isfinite(written):
@@ -740,6 +749,20 @@ def config_trust_problem(path: Path) -> Optional[str]:
     return None
 
 
+def _checked_config(cfg: ProcdiagConfig) -> ProcdiagConfig:
+    """*cfg* built anew from its values, so those set after it was built are checked.
+
+    Raises :class:`ConfigError` like the constructors do.
+    """
+    values = _plain(cfg)
+    if isinstance(cfg.db_path, os.PathLike):  # worked when set after building
+        values["db_path"] = os.fspath(cfg.db_path)
+    budget = cfg.budget
+    if isinstance(budget, BudgetConfig) and budget.throttle_notice():
+        values["budget"]["throttle_factor"] = budget._throttle_written
+    return type(cfg)(**values)
+
+
 def load_config(path: Optional[Path] = None) -> ProcdiagConfig:
     """Load a ``ProcdiagConfig`` from *path*.
 
@@ -751,7 +774,8 @@ def load_config(path: Optional[Path] = None) -> ProcdiagConfig:
     3. Otherwise return a ``ProcdiagConfig()`` with all defaults.
 
     The file is executed in a fresh namespace; the ``config`` variable in
-    that namespace is returned.  This is the same ``exec``-based loading used
+    that namespace is returned, every value checked again: the file may have set
+    some after building the models.  This is the same ``exec``-based loading used
     by netdiag for scenario files — it lets operators use full Python
     expressions in the config without a custom parser.
 
@@ -823,6 +847,12 @@ def load_config(path: Optional[Path] = None) -> ProcdiagConfig:
             "'config' 変数が ProcdiagConfig のインスタンスではありません: "
             f"{type(cfg)}{hint}"
         )
+    try:
+        cfg = _checked_config(cfg)
+    except ConfigError as e:
+        raise ValueError(
+            f"設定ファイルの読み込みに失敗しました: {path}\n{e}{hint}"
+        ) from e
     if not Path(cfg.db_path).is_absolute():
         db = Path(os.path.abspath(path)).parent / cfg.db_path
         old = Path(os.path.abspath(cfg.db_path))

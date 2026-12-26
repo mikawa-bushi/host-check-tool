@@ -177,6 +177,12 @@ class DiskFullRule(Rule):
         stepped = _one_step_mounts(self, mounts, window, "used", usable_bytes)
         return _one_step_notes(self.rule_id, "使用量", stepped)
 
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The mounts measured, less those whose growth is one step."""
+        mounts = _current_filesystems(store, window, _has_bytes)
+        stepped = _one_step_mounts(self, mounts, window, "used", usable_bytes)
+        return _mount_points(mounts, stepped)
+
 
 def _recent(forecast: Forecast) -> str:
     """The mention that a forecast rests on the last hours alone."""
@@ -273,7 +279,7 @@ def _same_filesystem(a: list, b: list) -> bool:
     return len(a) == len(b) and all(
         x["ts"] == y["ts"]
         and x["total"] == y["total"]
-        and x["inodes_total"] == y["inodes_total"]
+        and _column(x, "inodes_total") == _column(y, "inodes_total")
         and not _other_uuid(_column(x, "fs_uuid"), _column(y, "fs_uuid"))
         and _written_between(x["used"], y["used"])
         and _written_between(_column(x, "avail"), _column(y, "avail"))
@@ -422,6 +428,19 @@ def _one_step_mounts(
     return stepped
 
 
+def _mount_points(mounts: dict[str, _Filesystem], left_out: list[str]) -> set[str]:
+    """Every mount point of *mounts* but those of the *left_out* filesystems.
+
+    Nor those that are read-only now, which no rule about filling up judges.
+    """
+    return {
+        point
+        for mount, fs in mounts.items()
+        if mount not in left_out and not _column(fs.rows[-1], "read_only")
+        for point in (mount, *fs.also_at)
+    }
+
+
 def _one_step_notes(rule_id: str, what: str, mounts: list[str]) -> tuple[str, ...]:
     if not mounts:
         return ()
@@ -446,9 +465,10 @@ class IoBottleneckRule(Rule):
     ``min_duration_minutes`` such minutes (see ``episodes``), so seconds of
     pressure and recording gaps are never read as minutes.  The evidence block
     ranks the processes by what they read and wrote during that run, from
-    ``proc_samples``; when all per-process I/O counters are NULL (non-root
-    execution), the rule falls back to ``cg_samples``; when neither source has
-    data, the rule is silent.
+    ``proc_samples``.  When some or all per-process I/O counters are NULL
+    (non-root execution), it lists the cgroups of ``cg_samples`` too, and blames
+    a cgroup when that one did much more I/O than every readable process
+    together; when neither source has data, the rule is silent.
     """
 
     rule_id = "IO-BOTTLENECK-01"
@@ -505,70 +525,57 @@ class IoBottleneckRule(Rule):
         ep_stop = ep_end + MINUTE
         duration_minutes = (ep_stop - ep_start) / MINUTE
 
-        above_values = [
+        pressures = [
             row["psi_io_some10"]
             for row in sys_rows
-            if ep_start <= row["ts"] < ep_stop
-            and row["psi_io_some10"] is not None
-            and row["psi_io_some10"] > self.psi_threshold
+            if ep_start <= row["ts"] < ep_stop and row["psi_io_some10"] is not None
         ]
-        psi_avg = sum(above_values) / len(above_values)
+        psi_avg = sum(pressures) / len(pressures)
 
         # The culprits are ranked by what they read and wrote while the pressure
         # lasted, not over the whole window.
-        proc_rows = store.rows(
-            "proc_samples",
-            since=window.start_ts,
-            until=window.end_ts,
-        )
-        io_available = any(
-            r["io_write_delta"] is not None or r["io_read_delta"] is not None
+        proc_rows = [
+            r
+            for r in store.rows("proc_samples", since=ep_start, until=ep_stop)
+            if r["ts"] < ep_stop
+        ]
+        readable = [
+            r
             for r in proc_rows
-        )
-
-        top_writers: list[dict] = []
-        top_cg_writers: list[dict] = []
+            if r["io_write_delta"] is not None or r["io_read_delta"] is not None
+        ]
+        writers = _top_io(readable, "proc_id", "io_read_delta", "io_write_delta")
+        groups: list[tuple[int, int, int]] = []
         confidence = Confidence.HIGH
 
-        if io_available:
-            episode_rows = [r for r in proc_rows if ep_start <= r["ts"] < ep_stop]
-            for proc_id, read, write in _top_io(
-                episode_rows, "proc_id", "io_read_delta", "io_write_delta", self.top_n
-            ):
-                top_writers.append(
-                    {"name": store.proc_name(proc_id)} | _io_megabytes(read, write)
+        # Without root the counters of other users' processes are NULL.  The
+        # cgroups count them, and say whether one of them did the I/O.
+        if len(readable) < len(proc_rows) or not proc_rows:
+            cg_rows = [
+                r
+                for r in store.rows("cg_samples", since=ep_start, until=ep_stop)
+                if r["ts"] < ep_stop
+                and (
+                    r["io_wbytes_delta"] is not None or r["io_rbytes_delta"] is not None
                 )
-
-        else:
-            # Fallback: try cg_samples.
-            cg_rows = store.rows(
-                "cg_samples",
-                since=window.start_ts,
-                until=window.end_ts,
-            )
-            cg_io_available = any(
-                r["io_wbytes_delta"] is not None or r["io_rbytes_delta"] is not None
-                for r in cg_rows
-            )
-
-            if not cg_io_available:
+            ]
+            if not cg_rows and not readable:
                 # Neither proc nor cgroup data — stay silent.
                 return []
+            groups = _top_io(cg_rows, "cg_id", "io_rbytes_delta", "io_wbytes_delta")
+            seen = sum(read + write for _, read, write in writers)
+            most = sum(groups[0][1:]) if groups else 0
+            if not readable or most > _HIDDEN_IO_FACTOR * seen:
+                confidence = Confidence.LOW
 
-            confidence = Confidence.LOW
-
-            episode_cg_rows = [r for r in cg_rows if ep_start <= r["ts"] < ep_stop]
-            for cg_id, read, write in _top_io(
-                episode_cg_rows,
-                "cg_id",
-                "io_rbytes_delta",
-                "io_wbytes_delta",
-                self.top_n,
-            ):
-                top_cg_writers.append(
-                    {"unit_path": store.cg_unit_path(cg_id)}
-                    | _io_megabytes(read, write)
-                )
+        top_writers = [
+            {"name": store.proc_name(i)} | _io_megabytes(read, write)
+            for i, read, write in writers[: self.top_n]
+        ]
+        top_cg_writers = [
+            {"unit_path": store.cg_unit_path(i)} | _io_megabytes(read, write)
+            for i, read, write in groups[: self.top_n]
+        ]
 
         evidence = {
             "psi_io_avg": psi_avg,
@@ -599,17 +606,23 @@ class IoBottleneckRule(Rule):
         ]
 
 
+# A cgroup that read and wrote this many times what every readable process did
+# together holds a process procdiag could not read.  Less than that can be the
+# readahead and metadata only the cgroup counts.
+_HIDDEN_IO_FACTOR = 2.0
+
+
 def _top_io(
-    rows: list, key: str, read_col: str, write_col: str, top_n: int
+    rows: list, key: str, read_col: str, write_col: str
 ) -> list[tuple[int, int, int]]:
-    """``(id, bytes read, bytes written)`` of the *top_n* ids by read + write."""
+    """``(id, bytes read, bytes written)`` of each id with I/O, the most first."""
     totals: dict[int, list[int]] = {}
     for row in rows:
         read_write = totals.setdefault(row[key], [0, 0])
         read_write[0] += row[read_col] or 0
         read_write[1] += row[write_col] or 0
     ranked = sorted(totals.items(), key=lambda kv: sum(kv[1]), reverse=True)
-    return [(i, read, write) for i, (read, write) in ranked[:top_n] if read + write]
+    return [(i, read, write) for i, (read, write) in ranked if read + write]
 
 
 def _io_megabytes(read: int, write: int) -> dict[str, float]:
@@ -692,6 +705,15 @@ class DiskGrowthRule(Rule):
             "増分を判定できません: "
             + "、".join(f"{p} (完了 {done.get(p, 0)} 回)" for p in short),
         )
+
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The directories whose complete scans span long enough for a daily rate."""
+        shortest = _DISK_GROWTH_MIN_SPAN_HOURS * 3600.0
+        return {
+            path
+            for path, (_, series) in _growth_series(store, window).items()
+            if series and series[-1][0] - series[0][0] >= shortest
+        }
 
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
         """Hours until some directory's complete scans span 12 hours.
@@ -879,6 +901,12 @@ class DiskJournalRule(Rule):
         ):
             return ()
         return (f"dir_samples ({self.journal_path_prefix})",)
+
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The paths whose latest size is one: a scan cut short counted only a part."""
+        rows = store.rows("dir_samples", since=window.start_ts, until=window.end_ts)
+        latest = {row["path"]: row for row in rows if row["size_bytes"] is not None}
+        return {path for path, row in latest.items() if _complete(row)}
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run DISK-JOURNAL-01 against the observation window."""
@@ -1074,6 +1102,14 @@ class DiskInodeRule(Rule):
         )
         return _one_step_notes(self.rule_id, "inode 使用数", stepped)
 
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The mounts whose inodes were counted, less those that grew in one step."""
+        mounts = _current_filesystems(store, window, _has_inodes)
+        stepped = _one_step_mounts(
+            self, mounts, window, "inodes_used", lambda r: float(r["inodes_total"])
+        )
+        return _mount_points(mounts, stepped)
+
 
 # ---------------------------------------------------------------------------
 # FS-READONLY-01
@@ -1108,6 +1144,11 @@ class FsReadOnlyRule(Rule):
         "grep ' ro,' /proc/mounts",
         "journalctl -k -b all | grep -iE 'remount|EXT4-fs error|I/O error'",
     ]
+
+    def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
+        """The mounts whose read-only flag was recorded."""
+        rows = store.rows("disk_samples", since=window.start_ts, until=window.end_ts)
+        return {row["mountpoint"] for row in rows if row["read_only"] is not None}
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run FS-READONLY-01 against the observation window."""

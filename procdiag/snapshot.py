@@ -175,6 +175,7 @@ def _check_time_sync(item: _Item) -> List[SnapshotItem]:
 
 @_check("システム", "recording", "記録状況")
 def _check_recording(item: _Item, config: ProcdiagConfig) -> List[SnapshotItem]:
+    from .diagnosis.engine import late_seconds
     from .storage import Storage
 
     db = Path(config.db_path)
@@ -187,11 +188,12 @@ def _check_recording(item: _Item, config: ProcdiagConfig) -> List[SnapshotItem]:
             )
         ]
     with Storage(db, read_only=True) as store:
-        bounds = store.time_bounds("sys_samples")
+        bounds = store.system_bounds()
+        fresh = max(_RECORDING_FRESH_SEC, late_seconds(store))
     if bounds is None:
         return [item(INFO, f"DB はありますがサンプルがありません ({db})")]
     age = time.time() - bounds[1]
-    if age <= _RECORDING_FRESH_SEC:
+    if age <= fresh:
         return [
             item(
                 OK,

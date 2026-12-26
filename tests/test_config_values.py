@@ -257,6 +257,15 @@ def test_a_recording_keeps_the_config_as_procdiag_0_6_wrote_it():
     assert cfg.to_json() == KEPT_JSON
 
 
+def test_a_dict_edited_in_place_is_kept_like_one_given_to_the_model():
+    given = ProcdiagConfig(rules=RulesConfig(overrides={"R": {"warning_days": 14}}))
+    edited = ProcdiagConfig()
+    edited.rules.overrides["R"] = {"warning_days": 14}
+    assert edited.to_json() == given.to_json()
+    edited.rules.overrides["R"] = {"warning_days": "many"}
+    assert '"R":{"warning_days":"many"}' in edited.to_json()
+
+
 def test_a_path_that_is_not_utf8_keeps_an_unbounded_threshold_as_infinity():
     cfg = ProcdiagConfig(
         sampling=SamplingConfig(watch_dirs=[WatchDir(path="/v/\udc91")]),

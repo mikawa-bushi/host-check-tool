@@ -414,6 +414,142 @@ class TestLeakingProgramRestarted:
         store.close()
 
 
+class TestJobThatRunsAgainAndAgain:
+    """A job that grows while it works and frees its memory when it ends."""
+
+    @staticmethod
+    def _job(tmp_path, hours, every, length):
+        def processes(h):
+            run, age = divmod(h, every)
+            if age >= length:
+                return []
+            grown = age / length
+            return [
+                (
+                    0,
+                    3000 + int(run),
+                    100 * _MiB + 300 * _MiB * grown,
+                    40 + int(200 * grown),
+                    10 + int(200 * grown),
+                )
+            ]
+
+        store, _ = _recording(
+            tmp_path,
+            hours,
+            [("python3", "/usr/bin/python3 /opt/plc/nightly_index.py")],
+            processes,
+        )
+        return store
+
+    @pytest.mark.parametrize(
+        ("hours", "every", "length"), [(48, 24, 4), (24, 3, 1.2), (24, 6, 4)]
+    )
+    def test_it_is_not_a_leak(self, tmp_path, hours, every, length):
+        store = self._job(tmp_path, hours, every, length)
+
+        assert _findings(store, _LEAK_RULES) == []
+        store.close()
+
+    @pytest.mark.parametrize(("down_min", "reported"), [(25, True), (40, False)])
+    def test_a_service_down_for_less_than_half_an_hour_was_restarted(
+        self, tmp_path, down_min, reported
+    ):
+        store = self._job(tmp_path, 9, 3, 3 - down_min / 60)
+
+        found = _findings(store, ["MEM-LEAK-01"])
+
+        assert bool(found) is reported
+        if reported:
+            assert found[0].evidence["pids"] == [3000, 3001, 3002]
+        store.close()
+
+
+class TestPcSwitchedOffAtNight:
+    @pytest.mark.parametrize(
+        ("last_h", "reported"), [(3.9, True), (2.9, False)], ids=["service", "job"]
+    )
+    def test_only_recorded_time_ends_a_program(self, tmp_path, last_h, reported):
+        """Four days of 4 h; a new process grows each day, from boot to *last_h*."""
+        start = _start(76)
+        store = make_db(tmp_path, hours=76)
+        proc_id = _register(store, "gateway", "/opt/plc/gateway", start)
+        for day in range(4):
+            on = start + day * 24 * _HOUR
+            add_sys_baseline(store, hours=4, start_ts=on)
+            store.buffer(
+                "proc_samples",
+                [
+                    _sample(
+                        on + m * 60 + 5,
+                        proc_id,
+                        700 + day,
+                        rss=100 * _MiB + 20 * _MiB * m / 60,
+                    )
+                    for m in range(5, int(last_h * 60))
+                ],
+            )
+        store.flush(reason="synth")
+        store.rollup_incremental()
+
+        found = _findings(store, ["MEM-LEAK-01"])
+
+        assert bool(found) is reported
+        if reported:
+            assert found[0].evidence["pids"] == [700, 701, 702, 703]
+        store.close()
+
+
+class TestRebootThatGivesTheSamePid:
+    @staticmethod
+    def _rebooted(tmp_path, *, pss=False):
+        """A leaking daemon, PID 700 before and after a reboot of 90 s at 4 h."""
+        start = _start(8)
+        boot = start + 4 * _HOUR + 60
+
+        def processes(h):
+            minute = round(h * 60)
+            if minute in (240, 241):
+                return []
+            rss = 200 * _MiB + 20 * _MiB * (h if minute < 240 else h - 242 / 60)
+            return [(0, 700, rss, 40, 10, *([rss - 20 * _MiB] if pss else []))]
+
+        store, _ = _recording(
+            tmp_path, 8, [("gateway", "/opt/plc/gateway")], processes, start=start
+        )
+        for started, booted, alive in (
+            (start, start - 60, boot - 60),
+            (boot + 30, boot, start + 8 * _HOUR),
+        ):
+            store.conn.execute(
+                "INSERT INTO sessions (started_ts, boot_time, hostname,"
+                " procdiag_version, last_alive_ts, stopped_ts)"
+                " VALUES (?, ?, 'h', 'x', ?, ?)",
+                (started, booted, alive, alive),
+            )
+        store.conn.commit()
+        return store
+
+    def test_the_leak_goes_on_after_the_reboot(self, tmp_path):
+        store = self._rebooted(tmp_path)
+
+        (f,) = _findings(store, ["MEM-LEAK-01"])
+
+        assert f.evidence["pids"] == [700, 700]
+        assert f.evidence["slope_mb_per_h"] == pytest.approx(20.0, rel=0.01)
+        assert "記録中に再起動されても増え続けています (PID 700 → 700)" in f.proposal
+        store.close()
+
+    def test_the_pss_of_both_processes_confirms_it(self, tmp_path):
+        store = self._rebooted(tmp_path, pss=True)
+
+        (f,) = _findings(store, ["MEM-LEAK-01"])
+
+        assert f.evidence["pss_slope_mb_per_h"] == pytest.approx(20.0, rel=0.01)
+        assert f.confidence is Confidence.HIGH
+        store.close()
+
+
 class TestWorkerThatStartsNearTheEndOfARecording:
     @staticmethod
     def _pool(tmp_path, minutes_before_end):
@@ -612,6 +748,9 @@ class TestFindingsNameTheProcess:
             "/usr/bin/python3 /srv/plc@example.com/uploader.py",
             "/usr/bin/python3 /opt/plc/uploader.cfg",
             "/usr/bin/python3 -" + "v" * 161 + " /opt/plc/uploader.py",
+            "/usr/bin/python3 -m plc.recorder --config /etc/plc/uploader.py",
+            "/usr/bin/python3 /usr/bin/recorder --config /etc/plc/uploader.py",
+            "/usr/bin/python3 main.py /etc/plc/uploader.py",
         ],
     )
     def test_no_script_name_unless_it_is_a_plain_script_path(self, tmp_path, cmdline):
@@ -620,6 +759,24 @@ class TestFindingsNameTheProcess:
         (f,) = _findings(store, ["MEM-LEAK-01"])
 
         assert f.summary.startswith("python3 (PID 2102): RSS")
+        store.close()
+
+    @pytest.mark.parametrize(
+        "cmdline",
+        [
+            "/opt/plc/uploader.py",
+            "/bin/sh -c /opt/plc/uploader.py",
+            "/usr/bin/python3 -X dev /opt/plc/uploader.py /etc/plc/other.py",
+            "uv run /opt/plc/uploader.py",
+            "java -cp /opt/lib -jar /opt/plc/uploader.py",
+        ],
+    )
+    def test_the_script_a_command_starts_is_shown(self, tmp_path, cmdline):
+        store = self._uploader(tmp_path, cmdline)
+
+        (f,) = _findings(store, ["MEM-LEAK-01"])
+
+        assert f.summary.startswith("python3 uploader.py (PID 2102): RSS")
         store.close()
 
     def test_digits_of_another_worker_are_not_shown(self, tmp_path):
@@ -766,16 +923,19 @@ class TestOomVictim:
 
     @pytest.mark.parametrize(
         ("oom_line_at", "matched"),
-        [(-180, True), (-181, False), (60, True), (61, False)],
+        [(-600, True), (0, True), (60, True), (61, False)],
     )
-    def test_the_kernel_line_names_the_victim_only_around_its_last_sample(
+    def test_the_kill_is_matched_with_the_sample_just_before_the_kernel_line(
         self, tmp_path, oom_line_at, matched
     ):
+        """A PID the last minute's scans no longer had is not taken for the victim."""
         store = self._oom(tmp_path, respawn=True, oom_line_at=oom_line_at)
 
-        found = self._run(store)
+        (f,) = self._run(store)
 
-        assert bool(found) is matched
+        assert f.evidence["pid"] == 1000
+        assert f.confidence is Confidence.HIGH
+        assert (f.evidence["last_seen"] is not None) is matched
         store.close()
 
     def test_the_kernel_line_reports_a_kill_without_a_host_wide_crisis(self, tmp_path):
@@ -790,8 +950,10 @@ class TestOomVictim:
     def test_a_kernel_line_about_another_pid_is_not_this_process(self, tmp_path):
         store = self._oom(tmp_path, respawn=False, kernel_pid=999)
 
-        (f,) = self._run(store)
+        kill, f = self._run(store)
 
+        assert kill.evidence["pid"] == 999
+        assert kill.confidence is Confidence.HIGH
         assert f.evidence["pid"] == 1000
         assert "kernel_line" not in f.evidence
         assert f.confidence is Confidence.MEDIUM
@@ -802,7 +964,7 @@ class TestOomVictim:
     ):
         store = self._oom(tmp_path, respawn=True, kernel_pid=999)
 
-        assert self._run(store) == []
+        assert [f.evidence["pid"] for f in self._run(store)] == [999]
         store.close()
 
     def test_the_report_names_the_script_of_the_victim(self, tmp_path):
@@ -814,7 +976,7 @@ class TestOomVictim:
         (detected,) = [
             line for line in f.proposal.splitlines() if line.startswith("[検出]")
         ]
-        assert "python3 gateway.py (PID 1000) が消滅" in detected
+        assert "python3 gateway.py (PID 1000) を強制終了" in detected
         assert "--port" not in f.proposal
         store.close()
 
@@ -852,11 +1014,12 @@ class TestOomFindingsPerProgram:
         store = make_db(tmp_path, hours=7)
         swapping = [
             _host(
-                t0 + i, swap_out=4096 if any(e - 60 <= t0 + i <= e for e in ends) else 0
+                t0 + i, swap_out=_MiB if any(e - 60 <= t0 + i <= e for e in ends) else 0
             )
             for i in range(0, 7 * 3600, 10)
         ]
         proc_id = _register(store, "reportgen", "/opt/plc/reportgen", t0)
+        other = _register(store, "sshd", "/usr/sbin/sshd -D", t0)
         store.buffer("sys_samples", swapping)
         store.buffer(
             "proc_samples",
@@ -864,6 +1027,10 @@ class TestOomFindingsPerProgram:
                 _sample(t0 + i, proc_id, pid, rss=400 * _MiB)
                 for pid, start, end in runs
                 for i in range(start, end + 1, 10)
+            ]
+            + [
+                _sample(t0 + i, other, 50, rss=20 * _MiB)
+                for i in range(0, 7 * 3600, 10)
             ],
         )
         store.buffer(
@@ -911,7 +1078,7 @@ class TestOomFindingsPerProgram:
 class TestNoOomKillWhileTheProgramRuns:
     @staticmethod
     def _recorded(tmp_path, name, runs, swap_minutes):
-        """Twelve hours of an 8 GiB host with a 4 KiB swap-out in each of
+        """Twelve hours of an 8 GiB host with a 1 MiB swap-out in each of
         *swap_minutes*.  *runs* are ``(pid, start_h, end_h)`` of the program
         *name* (300 MiB, flat); a plc process runs throughout."""
         t0 = time.time() // 60 * 60 - 13 * _HOUR
@@ -919,7 +1086,7 @@ class TestNoOomKillWhileTheProgramRuns:
         store.buffer(
             "sys_samples",
             [
-                _host(t0 + m * 60, swap_out=4096 if m in swap_minutes else 0)
+                _host(t0 + m * 60, swap_out=_MiB if m in swap_minutes else 0)
                 for m in range(12 * 60)
             ],
         )
@@ -968,7 +1135,7 @@ class TestOomWithoutKernelLineJudgesTheProgramsSpan:
     def _recorded(tmp_path, runs, *, name="plc-gateway"):
         """Twelve hours of an 8 GiB host and the program *name* (300 MiB, flat).
 
-        *runs* are ``(pid, first_tick, end_tick)`` in 30 s samples.  A 4 KiB
+        *runs* are ``(pid, first_tick, end_tick)`` in 30 s samples.  A 1 MiB
         swap-out a minute before the last sample is the only memory crisis.
         """
         last_sample = max(end for _pid, _first, end in runs) - 1

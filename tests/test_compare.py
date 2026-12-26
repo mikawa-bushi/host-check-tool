@@ -96,6 +96,7 @@ def _diag(*, measurements=None, findings=None, folded=None, **kw):
 
 
 def _side(name, diag, *, db="one.db", raw_hours=168.0, **meta):
+    raw = (_W.end_ts - raw_hours * 3600.0, _W.end_ts)
     return Side(
         name=name,
         db=Path(db),
@@ -103,7 +104,7 @@ def _side(name, diag, *, db="one.db", raw_hours=168.0, **meta):
         schema_version=meta.get("schema_version", "4"),
         recording_config=meta.get("recording_config", "{}"),
         requested=Period(None, None),
-        result=None if diag is None else Evaluated(_W, raw_hours, diag),
+        result=None if diag is None else Evaluated(_W, raw, diag),
     )
 
 
@@ -372,6 +373,24 @@ class TestNotesAndExitCodes:
         schema = next(n for n in cmp.notes if n.kind is NoteKind.SCHEMA_DIFFERS)
         assert "影響することがあります" in schema.message
 
+    @pytest.mark.parametrize(
+        "config, noted",
+        [
+            ('{"db_path": "b.db", "x": 1}', False),
+            ('{"db_path": "a.db", "x": 2}', True),
+            ("cut off {", True),
+        ],
+    )
+    def test_where_the_db_lies_is_no_other_setting(self, config, noted):
+        cmp = _compare(
+            _diag(),
+            _diag(),
+            b={"recording_config": '{"db_path": "a.db", "x": 1}'},
+            a={"recording_config": config},
+        )
+        kinds = [n.kind for n in cmp.notes]
+        assert (NoteKind.RECORDING_CONFIG_DIFFERS in kinds) is noted
+
     def test_partial_raw_coverage_names_the_raw_rules(self):
         before = _diag(evaluated=["MEM-LEAK-01", "CPU-SATURATION-01", "OOM-KILL-01"])
         cmp = _compare(before, _diag(), b={"raw_hours": 48.0})
@@ -522,7 +541,7 @@ def _timed(name, diag, hours):
         schema_version="4",
         recording_config="{}",
         requested=Period(None, None),
-        result=Evaluated(Window(0.0, hours * 3600.0), hours, diag),
+        result=Evaluated(Window(0.0, hours * 3600.0), (0.0, hours * 3600.0), diag),
     )
 
 

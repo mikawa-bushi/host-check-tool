@@ -574,3 +574,51 @@ class TestForeignDb:
         _write(db, "UPDATE meta SET value='1' WHERE key='schema_version'")
         result = runner.invoke(cli, ["record", "--db", str(db), "--duration", "2s"])
         assert result.exit_code == 0, result.output
+
+
+class TestEmptyValues:
+    """``-o "$REPORT"`` with an unset variable is not "option not given"."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param(["check", "--only", ""], id="only"),
+            pytest.param(["check", "--only", " , "], id="only-separators"),
+            pytest.param(["check", "--skip", ""], id="skip"),
+            pytest.param(["check", "-o", ""], id="output"),
+            pytest.param(["compare", "--before", "", "--after", "2026-01-01.."]),
+            pytest.param(["compare", "--before", "..2026-01-01", "--after", ""]),
+            pytest.param(["compare", "--at", "2026-01-01", "--only", ""]),
+            pytest.param(["compare", "--at", "2026-01-01", "--before", ""]),
+            pytest.param(["compare", "--at", "2026-01-01", "-o", ""]),
+            pytest.param(["export", "--out", ""], id="export-out"),
+            pytest.param(["bundle", "--out", ""], id="bundle-out"),
+            pytest.param(["prune", "--raw", ""], id="raw"),
+            pytest.param(["prune", "--rollup", ""], id="rollup"),
+        ],
+    )
+    def test_an_empty_value_is_refused(
+        self, runner, tmp_path, monkeypatch, good_db, command
+    ):
+        monkeypatch.chdir(tmp_path)
+        before = sorted(tmp_path.iterdir())
+        result = runner.invoke(cli, [*command, "--db", str(good_db)])
+        _assert_refused(result)
+        assert "空の値" in result.output
+        assert sorted(tmp_path.iterdir()) == before
+
+    @pytest.mark.parametrize(
+        "command", [["quick", "--duration", "1s", "--out", ""], ["init", ""]]
+    )
+    def test_an_empty_folder_is_not_the_current_one(
+        self, runner, tmp_path, monkeypatch, command
+    ):
+        monkeypatch.chdir(tmp_path)
+        _assert_refused(runner.invoke(cli, command))
+        assert list(tmp_path.iterdir()) == []
+
+    def test_empty_periods_of_two_dbs_are_refused(self, runner, good_db):
+        for option in ("--before", "--after"):
+            _assert_refused(
+                runner.invoke(cli, ["compare", str(good_db), str(good_db), option, ""])
+            )

@@ -151,15 +151,16 @@ class ProcessSampler(Sampler):
         self._resolve_proc = resolve_proc
         # record_fd_limits(proc_id, soft, hard); None disables limit capture.
         self._record_fd_limits = record_fd_limits
-        # proc_ids whose FD limits are already recorded.
-        self._fd_limits_known: set[int] = set()
+        # proc_id -> the (soft, hard) FD limits recorded last.
+        self._fd_limits: dict[int, tuple[int, int]] = {}
         # PID -> psutil.Process object cache.
         self._pid_cache: dict[int, psutil.Process] = {}
-        # PID -> (name, proc_id): name/cmdline are immutable per process, so
-        # re-reading them every tick costs ~1/3 of the scan (M8 measurement).
+        # PID -> (name, proc_id, cmdline hash).  Re-reading them every tick costs
+        # ~1/3 of the scan (M8 measurement), so an exec (a start script that
+        # becomes the program) is looked for about once a minute only.
         # PID reuse within one 10s tick window is accepted, same as the
         # cpu_percent diff baseline.
-        self._identity: dict[int, tuple[str, int]] = {}
+        self._identity: dict[int, tuple[str, int, str]] = {}
         # PIDs whose io_counters raised AccessDenied: privileges don't change
         # over a process lifetime, so skip the failing read (and its exception
         # cost — one per process per tick when running non-root) from then on.
@@ -204,8 +205,10 @@ class ProcessSampler(Sampler):
                 )
                 if identity is None:
                     proc_id = self._register(pid, proc, reading, ts, ctx)
+                elif reading.name is not None and reading.name != identity[0]:
+                    proc_id = self._renamed(pid, proc, reading, ts, ctx)
                 else:
-                    _, proc_id = identity
+                    proc_id = identity[1]
             except psutil.NoSuchProcess:
                 # Process died between the pid listing and oneshot.
                 self._forget(pid)
@@ -310,8 +313,8 @@ class ProcessSampler(Sampler):
     ) -> _Reading:
         """Read one process's metrics inside a single ``oneshot()`` block.
 
-        Name and cmdline are only read on the first read of a PID (they never
-        change for a live process).  Per-attribute AccessDenied / zombie errors
+        The cmdline is only read on the first read of a PID, the name then and
+        with the FDs (see :meth:`_renamed`).  Per-attribute AccessDenied / zombie errors
         degrade just that column to None; NoSuchProcess and a process-wide
         AccessDenied propagate to the caller.
         """
@@ -322,8 +325,9 @@ class ProcessSampler(Sampler):
                 status: Optional[str] = proc.status()  # stat is cached in oneshot
             except _DENIED_OR_ZOMBIE:
                 status = None
-            if first_read:
+            if first_read or read_fds:
                 name = proc.name()
+            if first_read:
                 try:
                     cmdline = proc.cmdline()
                 except _DENIED_OR_ZOMBIE:
@@ -384,24 +388,57 @@ class ProcessSampler(Sampler):
             replace_digits=ctx.config.sampling.cmdline_normalize,
         )
         proc_id = self._resolve_proc(reading.name, hash12, sample, ts)
-        self._identity[pid] = (reading.name, proc_id)
+        self._identity[pid] = (reading.name, proc_id, hash12)
         self._capture_fd_limits(proc_id, proc)
         return proc_id
 
-    def _capture_fd_limits(self, proc_id: int, proc: psutil.Process) -> None:
-        """Record RLIMIT_NOFILE once per identity (best effort).
+    def _renamed(
+        self,
+        pid: int,
+        proc: psutil.Process,
+        reading: _Reading,
+        ts: float,
+        ctx: RunContext,
+    ) -> int:
+        """The ``proc_id`` of a PID whose name is no longer the one registered.
 
-        Reading another user's limits needs root, so failures are expected when
-        recording non-root; a later PID of the same identity may still succeed.
+        It runs another program only when the cmdline changed too: a process
+        may set its own name, and a kernel worker (no cmdline) shows its current
+        work in it.
         """
-        if self._record_fd_limits is None or proc_id in self._fd_limits_known:
+        _, proc_id, hash12 = self._identity[pid]
+        try:
+            cmdline = proc.cmdline()
+        except _DENIED_OR_ZOMBIE:
+            cmdline = []
+        if cmdline:
+            new_hash, _ = normalize_cmdline(
+                cmdline, replace_digits=ctx.config.sampling.cmdline_normalize
+            )
+            if new_hash != hash12:
+                return self._register(
+                    pid, proc, reading._replace(cmdline=cmdline), ts, ctx
+                )
+        self._identity[pid] = (reading.name, proc_id, hash12)
+        return proc_id
+
+    def _capture_fd_limits(self, proc_id: int, proc: psutil.Process) -> None:
+        """Record the RLIMIT_NOFILE of a new PID on its identity (best effort).
+
+        Every PID is read once, because a restart may bring another limit; only
+        a change is written.  Reading another user's limits needs root, so
+        failures are expected when recording non-root.
+        """
+        if self._record_fd_limits is None:
             return
         try:
             soft, hard = proc.rlimit(psutil.RLIMIT_NOFILE)
         except Exception:  # AccessDenied / NoSuchProcess / platform without rlimit
             return
-        self._record_fd_limits(proc_id, int(soft), int(hard))
-        self._fd_limits_known.add(proc_id)
+        limits = (int(soft), int(hard))
+        if self._fd_limits.get(proc_id) != limits:
+            self._record_fd_limits(proc_id, *limits)
+            self._fd_limits[proc_id] = limits
 
     def _io_deltas(
         self,

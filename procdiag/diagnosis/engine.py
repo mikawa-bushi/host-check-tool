@@ -702,7 +702,12 @@ class Engine:
 
 
 def _hole_seconds(store: "Storage") -> float:
-    """How long a stretch without a system sample must be to be a hole.
+    """How long a stretch without a system sample must be to be a hole."""
+    return max(_MIN_HOLE_SECONDS, late_seconds(store))
+
+
+def late_seconds(store: "Storage") -> float:
+    """How long after a system sample the next one is overdue.
 
     The sampling step is ``sampling.system_interval`` of the recording's
     config in ``meta``; a DB without it is taken to sample every second.
@@ -712,8 +717,8 @@ def _hole_seconds(store: "Storage") -> float:
             json.loads(store.meta()["config"])["sampling"]["system_interval"]
         )
     except (KeyError, TypeError, ValueError):
-        return _MIN_HOLE_SECONDS
-    return max(_MIN_HOLE_SECONDS, _HOLE_STEPS * interval)
+        interval = 1.0
+    return _HOLE_STEPS * interval
 
 
 def _adjusted_config_notes(store: "Storage", window: Window) -> list[str]:

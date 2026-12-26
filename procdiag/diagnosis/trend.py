@@ -280,6 +280,10 @@ _MIN_RUN_HOURS = 1.0
 # process of its program continues it: a restart that starts the new process
 # before the old one has exited.
 _RESTART_OVERLAP_SEC = 300.0
+# A process that starts longer than this after the last one of its program
+# stopped is a new run of a job (a backup every night), not a restart: a job
+# that frees its memory when it ends is no leak, however often it runs.
+_RESTART_GAP_SEC = 1800.0
 # The time between the rows of a process that has only one, and the least that
 # can be between the rows of ``proc_rollup_1m``.
 _DEFAULT_STEP_SEC = 60.0
@@ -334,6 +338,19 @@ class ProcInstance:
             and end - self.last_ts > self.step
         )
 
+    def ended_long_before(
+        self, start: float, holes: Sequence[tuple[float, float]]
+    ) -> bool:
+        """Whether a process starting at *start* is too late to be its restart.
+
+        Only recorded time counts, so that a PC switched off at night does not
+        end its programs.  Up to a step passes unseen before the first row.
+        """
+        if self.pid is None or start - self.last_ts <= _RESTART_GAP_SEC:
+            return False
+        off = sum(max(0.0, min(b, start) - max(a, self.last_ts)) for a, b in holes)
+        return start - self.last_ts - off - self.step > _RESTART_GAP_SEC
+
     def fit(
         self,
         *,
@@ -358,49 +375,77 @@ class ProcInstance:
         )
 
 
+def reboots(store: "Storage") -> list[tuple[float, float]]:
+    """``(last sign of life, boot)`` of each reboot between recording sessions."""
+    sessions = store.sessions()
+    return [
+        (before["last_alive_ts"], after["boot_time"])
+        for before, after in zip(sessions, sessions[1:])
+        if (after["boot_time"] or 0.0) > (before["last_alive_ts"] or math.inf)
+    ]
+
+
 def proc_instances(
     processes: ProcessColumns,
     column: str,
+    *,
+    holes: Sequence[tuple[float, float]] = (),
+    reboots: Sequence[tuple[float, float]] = (),
 ) -> list[ProcInstance]:
     """Follow the processes of each program in *processes*.
 
-    *processes* is ``Storage.proc_rollup_columns()``.
+    *processes* is ``Storage.proc_rollup_columns()``, *holes* is
+    ``Window.holes``.  The rows of one PID before and after one of *reboots*
+    are two processes.
 
     A process that starts once another process of the same program has stopped
-    continues that one's instance (a restart), even if the old one's last row
-    is up to ``_RESTART_OVERLAP_SEC`` later.  An instance has stopped when its
-    last row is more than a step before the last row of any process: one that
-    runs to the end of the recording is running still, and a process of its
-    program that starts near the end is another worker.  One that starts while
-    every instance still runs is a new instance (another worker).  When several
-    have stopped, the one that stopped last is continued.  Rows rolled up before
-    procdiag kept processes apart (no PID) are one stretch of the program that
-    a process with a PID continues whatever the clocks say.  Rows whose
-    *column* is NULL are skipped.
+    continues that one's instance (a restart), unless more than
+    ``_RESTART_GAP_SEC`` were recorded in between, and even if the old one's
+    last row is up to ``_RESTART_OVERLAP_SEC`` later.  An instance has stopped
+    when its last row is more than a step before the last row of any process:
+    one that runs to the end of the recording is running still, and a process of
+    its program that starts near the end is another worker.  One that starts
+    while every instance still runs is a new instance (another worker).  When
+    several have stopped, the one that stopped last is continued.  Rows rolled
+    up before procdiag kept processes apart (no PID) are one stretch of the
+    program that a process with a PID continues whatever the clocks say.  Rows
+    whose *column* is NULL are skipped.
     """
-    runs: dict[tuple[int, Optional[int]], Series] = {}
-    for process, columns in processes.items():
+    runs: list[tuple[int, Optional[int], Series]] = []
+    for (proc_id, pid), columns in processes.items():
         times, values = columns["ts_min"], columns[column]
         if None in values:
             known = [v is not None for v in values]
             times = list(compress(times, known))
             values = list(compress(values, known))
         if times:
-            runs[process] = (times, list(map(float, values)))
+            series = (times, list(map(float, values)))
+            runs += [
+                (proc_id, pid, run)
+                for run in (
+                    [series] if pid is None else _split_at_holes(series, reboots)
+                )
+            ]
 
-    end = max((times[-1] for times, _ in runs.values()), default=0.0)
-    by_program: dict[int, list[ProcInstance]] = {}
-    for (proc_id, pid), series in sorted(
-        runs.items(),
-        key=lambda kv: (kv[0][1] is not None, kv[1][0][0], kv[0][0], kv[0][1] or 0),
+    end = max((times[-1] for _, _, (times, _) in runs), default=0.0)
+    instances: list[ProcInstance] = []
+    # The instances of each program that a later process may still continue.
+    recent: dict[int, list[ProcInstance]] = {}
+    for proc_id, pid, series in sorted(
+        runs, key=lambda run: (run[1] is not None, run[2][0][0], run[0], run[1] or 0)
     ):
-        instances = by_program.setdefault(proc_id, [])
-        stopped = [i for i in instances if i.stopped_before(series[0][0], end)]
+        start = series[0][0]
+        program = recent[proc_id] = [
+            i for i in recent.get(proc_id, ()) if not i.ended_long_before(start, holes)
+        ]
+        stopped = [i for i in program if i.stopped_before(start, end)]
         if stopped:
             max(stopped, key=lambda i: i.last_ts).runs.append((pid, series))
         else:
-            instances.append(ProcInstance(proc_id, [(pid, series)]))
-    return [i for instances in by_program.values() for i in instances]
+            instance = ProcInstance(proc_id, [(pid, series)])
+            instances.append(instance)
+            program.append(instance)
+    return instances
 
 
 def proc_details(obs: Observation) -> dict[str, Any]:
@@ -438,14 +483,17 @@ def script_label(cmdline: Optional[str]) -> Optional[str]:
     Only an argument that is a path (with a ``/``) to a file with a script
     extension counts, never one with ``=``, ``:`` or ``@`` in it, and only a
     file name without digits: *cmdline* is the first process's, and another
-    process of the program may differ from it in digits.
+    process of the program may differ from it in digits.  A file that a module
+    or another program gets as its argument is no script.
     """
     if not cmdline:
         return None
     args = cmdline.split()
     if len(cmdline) >= CMDLINE_SAMPLE_CHARS:
         args = args[:-1]  # possibly cut short
-    for arg in args:
+    for before, arg in zip(["", *args], args):
+        if arg == "-m":  # python -m module
+            return None
         name = arg.rsplit("/", 1)[-1]
         if (
             "/" in arg
@@ -454,6 +502,9 @@ def script_label(cmdline: Optional[str]) -> Optional[str]:
             and not any(c.isdigit() for c in name)
         ):
             return name
+        is_program = "/" in arg or name.endswith(_SCRIPT_SUFFIXES)
+        if is_program and before and not before.startswith("-"):
+            return None  # what follows are its arguments
     return None
 
 
@@ -531,7 +582,10 @@ class ProcessTrendRule:
         identities = store.proc_identities()
         observations = []
         for instance in proc_instances(
-            store.proc_rollup_columns(window.start_ts, window.end_ts), self._column
+            store.proc_rollup_columns(window.start_ts, window.end_ts),
+            self._column,
+            holes=window.holes,
+            reboots=reboots(store),
         ):
             fit = instance.fit(
                 min_points=_FIT_MIN_POINTS,
