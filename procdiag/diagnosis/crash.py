@@ -41,10 +41,10 @@ OOM-KILL-01 design:
       (``mem_used + mem_available`` from the nearest sys_sample).
    e. The kernel's count of OOM kills (``proc_counts.oom_kills``) rose between
       a minute before the last scan that saw it alive and the scan after the
-      one that missed it, or was not recorded.  With the count unchanged the program ended for
-      another reason, such as finishing its work.  A userspace OOM daemon
-      kills without the kernel counting it: where one ran, the suspicion stays
-      and names it.
+      one that missed it, or was not recorded.  With the count unchanged the
+      program ended for another reason, such as finishing its work.  A userspace
+      OOM daemon kills without the kernel counting it: where one ran, the
+      suspicion stays and names it.
 3. ``max_findings`` in all: the kernel's kills first, the largest of each program
    before the second of any, so a crash loop does not hide another victim; then
    the suspicions by last RSS.  The first finding says how many kills were left

@@ -1134,7 +1134,7 @@ class TestExactZombiesAndFdLimits:
         now = time.time()
         store.buffer(
             "proc_counts",
-            [(now - 8 * _HOUR + i * 600, 200, i // 4) for i in range(48)],
+            [(now - 8 * _HOUR + i * 600, 200, i // 4, None) for i in range(48)],
         )
         store.flush()
         (f,) = ZombieRule().evaluate(store, _window(hours=9))

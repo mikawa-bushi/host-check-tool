@@ -1947,7 +1947,13 @@ def _zombie_scans(store, counts):
     store.buffer(
         "proc_counts",
         [
-            make_row("proc_counts", ts=_T0 + i * _SCAN, total=120, zombies=z)
+            make_row(
+                "proc_counts",
+                ts=_T0 + i * _SCAN,
+                total=120,
+                zombies=z,
+                oom_kills=None,
+            )
             for i, z in enumerate(counts)
         ],
     )

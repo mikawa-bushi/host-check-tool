@@ -640,7 +640,7 @@ class TestRecordingShorterThanALine:
         )
         store.buffer(
             "proc_counts",
-            [(start + 60 * k, 100, 1 + k) for k in range(int(hours * 60))],
+            [(start + 60 * k, 100, 1 + k, None) for k in range(int(hours * 60))],
         )
         store.flush(reason="synth")
         diag = Engine(_cfg(min_obs_hours=0.0)).run(store, only=["ZOMBIE-01"])
