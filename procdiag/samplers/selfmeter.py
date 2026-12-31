@@ -68,6 +68,7 @@ class SelfMeter:
         self._proc = psutil.Process(os.getpid())
         # Initialise cpu_percent once so the first call to sample() is valid.
         self._proc.cpu_percent(interval=None)
+        self._primed_mono = time.monotonic()
 
         # Sliding window: deque of (mono_ts, cpu_pct) tuples within _WINDOW_SEC.
         self._window: Deque[Tuple[float, float]] = deque()
@@ -93,13 +94,14 @@ class SelfMeter:
     # Public API
     # ------------------------------------------------------------------
 
-    def sample(self) -> Tuple[float, int]:
+    def sample(self) -> Tuple[Optional[float], int]:
         """Return ``(cpu_pct_since_last_sample, rss_bytes)`` for this process.
 
         ``cpu_pct`` is the CPU usage since the previous call (psutil interval=None
         differential mode).  ``__init__`` primes the counter, so the first call
         reports the usage since construction — which includes start-up work
-        (see the module docstring on the warm-up grace).
+        (see the module docstring on the warm-up grace).  ``cpu_pct`` is None
+        while that is less than ``_MIN_SAMPLE_INTERVAL_SEC`` ago.
 
         Calls spaced closer than ``_MIN_SAMPLE_INTERVAL_SEC`` return the cached
         reading: with interval=None the percentage is computed over the wall
@@ -112,6 +114,10 @@ class SelfMeter:
             and now - self._last_sample_mono < _MIN_SAMPLE_INTERVAL_SEC
         ):
             return self._last_sample
+        if self._last_sample is None and now - self._primed_mono < (
+            _MIN_SAMPLE_INTERVAL_SEC
+        ):
+            return None, self._proc.memory_info().rss
         cpu = self._proc.cpu_percent(interval=None)
         rss = self._proc.memory_info().rss
         self._last_sample = (cpu, rss)
@@ -146,14 +152,15 @@ class SelfMeter:
         averaged = mono_now - self._first_update_mono - self._cfg.warmup_sec
         if averaged < 0:
             return None  # start-up cost is not steady-state overhead
-        self._window.append((mono_now, cpu))
+        if cpu is not None:
+            self._window.append((mono_now, cpu))
 
         # Evict samples older than the window.
         cutoff = mono_now - _WINDOW_SEC
         while self._window and self._window[0][0] < cutoff:
             self._window.popleft()
 
-        if averaged < _WINDOW_SEC:
+        if averaged < _WINDOW_SEC or not self._window:
             return None
 
         avg = sum(v for _, v in self._window) / len(self._window)

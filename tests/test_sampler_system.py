@@ -17,6 +17,7 @@ exercise the PSI-less code path.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import pytest
@@ -24,6 +25,7 @@ import pytest
 from procdiag.config import BudgetConfig, ProcdiagConfig
 from procdiag.core import Capability
 from procdiag.core.sampler import RunContext, SampleBatch, SystemSnapshot
+from procdiag.samplers import selfmeter
 from procdiag.samplers.selfmeter import SelfMeter
 from procdiag.samplers.system import SystemSampler, parse_psi
 from procdiag.storage import TABLE_COLUMNS
@@ -316,13 +318,45 @@ class TestSelfMeter:
         meter = _make_meter()
         assert meter.factor == pytest.approx(1.0)
 
-    def test_sample_returns_tuple(self):
-        """sample() should return a (float, int) tuple."""
-        meter = _make_meter()
-        cpu, rss = meter.sample()
-        assert isinstance(cpu, float)
-        assert isinstance(rss, int)
-        assert rss > 0
+    @staticmethod
+    def _meter_at(monkeypatch, cpu_seconds):
+        """A meter made at 0 s, and a clock; psutil's own arithmetic, faked."""
+        clock = SimpleNamespace(now=0.0, last=0.0)
+        monkeypatch.setattr(selfmeter.time, "monotonic", lambda: clock.now)
+
+        def cpu_percent(interval=None):
+            elapsed, clock.last = clock.now - clock.last, clock.now
+            return 100.0 * cpu_seconds / elapsed if elapsed else 0.0
+
+        monkeypatch.setattr(
+            selfmeter.psutil,
+            "Process",
+            lambda _pid: SimpleNamespace(
+                cpu_percent=cpu_percent,
+                memory_info=lambda: SimpleNamespace(rss=4096),
+            ),
+        )
+        return _make_meter(), clock
+
+    def test_a_first_reading_right_after_start_up_is_not_a_percentage(
+        self, monkeypatch
+    ):
+        # One 10 ms tick of CPU over 6.5 ms would read as 154 %.
+        meter, clock = self._meter_at(monkeypatch, cpu_seconds=0.01)
+        clock.now = 0.0065
+
+        assert meter.sample() == (None, 4096)
+        assert meter.update(clock.now) is None
+
+        clock.now = 1.0065
+        cpu, _rss = meter.sample()
+        assert cpu == pytest.approx(1.0, abs=0.1)
+
+    def test_a_first_reading_a_second_after_start_up_counts(self, monkeypatch):
+        meter, clock = self._meter_at(monkeypatch, cpu_seconds=0.05)
+        clock.now = 1.0
+
+        assert meter.sample() == (pytest.approx(5.0), 4096)
 
     def test_throttle_down_when_over_budget(self):
         """When the moving average exceeds the budget, throttle_down is emitted."""
