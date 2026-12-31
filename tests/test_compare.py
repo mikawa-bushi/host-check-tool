@@ -27,6 +27,7 @@ from procdiag.compare import (
     classify,
     exit_code,
     parse_instant,
+    parse_period,
     plan_request,
     run_compare,
 )
@@ -607,3 +608,17 @@ class TestNothingToCompare:
         cmp = _compare(before, after)
         assert [r.verdict for r in cmp.rows] == [Verdict.RESOLVED]
         assert exit_code(cmp) == 0
+
+
+def test_a_db_given_as_a_period_shows_how_to_compare_two_dbs(tmp_path):
+    recording = tmp_path / "before"
+    recording.touch()
+    for given in ("before.db", str(recording)):
+        with pytest.raises(
+            CompareError, match=r"procdiag compare 修正前\.db 修正後\.db"
+        ):
+            parse_period(given)
+
+    with pytest.raises(CompareError) as error:
+        parse_period("2026-10-28 09:00")
+    assert "修正前.db" not in str(error.value)

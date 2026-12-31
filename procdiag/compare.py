@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -85,9 +86,13 @@ def parse_instant(text: str) -> float:
 def parse_period(text: str) -> Period:
     """``START..END`` (half-open); either end may be omitted."""
     if ".." not in text:
-        raise CompareError(
-            f"期間は START..END の形で指定してください (片側は省略可): '{text}'"
-        )
+        message = f"期間は START..END の形で指定してください (片側は省略可): '{text}'"
+        if text.endswith(".db") or os.path.isfile(text):
+            message += (
+                "。2 つの DB を比べるときは、オプションを付けずに並べます: "
+                "procdiag compare 修正前.db 修正後.db"
+            )
+        raise CompareError(message)
     start, _, end = text.partition("..")
     period = Period(
         parse_instant(start) if start.strip() else None,
