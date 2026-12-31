@@ -129,6 +129,7 @@ def _cpu_singlecore(ev: Evidence) -> str:
     peak = _inert(ev["core_max_pct"])
     minutes = _inert(ev["duration_minutes"])
     top = ev["top_processes"]
+    labels = ev.get("top_labels", top)
     cpus = ev.get("cpu_count")
     python = ""
     if top and "python" in top[0].lower():
@@ -140,20 +141,49 @@ def _cpu_singlecore(ev: Evidence) -> str:
             "また、`multiprocessing` モジュールへの切り替えや、処理の `asyncio` 化を"
             "検討してください。"
         )
+    if "pid" in ev:
+        pid = _inert(ev["pid"])
+        others = _join(labels[1:], "、")
+        return "\n".join(
+            [
+                f"[検出] プロセス「{_inert(labels[0])}」が、CPU 1 コア分を {minutes}分間"
+                f"使い続けています (この間の CPU 全体の平均は {ev['cpu_avg_pct']:.1f}%)。",
+                "[根拠] proc_rollup_1m で、このプログラムの CPU 使用率 "
+                f"(1 コアが 100%) は平均 {_inert(ev['process_cpu_pct'])}%。"
+                f"{_inert(ev['process_pct_threshold'])}% 以上の分が、ほぼ途切れずに"
+                f" {minutes}分続きました。"
+                + (
+                    f"同じ時間に CPU を使っていたほかの上位: {others}。"
+                    if others
+                    else ""
+                ),
+                f"[暫定対処] `ps -o pid,etime,args -p {pid}` で何の処理かを調べ、"
+                "続いていてよい処理 (計算・変換・バックアップなど) かを確かめてください "
+                "(PID は記録したときのものです)。"
+                f"スレッドごとの使用率は `top -H -p {pid}` で分かります。"
+                "予定に無い処理なら、無限ループや、失敗と再試行のくり返しが疑われます。",
+                "[恒久対処] 予定に無い処理なら、そのプログラムの不具合を直してください。"
+                "必要な処理なら、並列化するか、ほかの処理と重ならない時間に動かすことを"
+                "検討してください。" + python,
+                "[影響予測] この処理が続く間、1 コアがふさがります。この処理自体の速さも"
+                " 1 コア分で頭打ちです。CPU の少ないホストやほかの負荷が重なる時間には、"
+                "ほかの処理も遅くなります。",
+            ]
+        )
     return "\n".join(
         [
             f"[検出] シングルコア飽和を検出 — cpu_max_core が {peak}% に達する一方、"
             f"CPU 全体平均は {ev['cpu_avg_pct']:.1f}% と低い状態が {minutes}分間"
-            f"続いています。上位プロセス: {_join(top, ', ')}",
+            f"続いています。上位プロセス: {_join(labels, ', ')}",
             f"[根拠] sys_samples を 1 秒ごとに見て、最も忙しいコアが {peak}% に達し、"
             "CPU 全体"
             + (f" (記録した CPU 数 {_inert(cpus)} 個)" if cpus else "")
             + f"が {_inert(ev['cpu_avg_limit_pct'])}% 未満の秒が 1 分の半分以上を"
             f"占める分が、連続 {minutes}分。"
             "該当時間帯の proc_rollup_1m で CPU 使用量の多かった上位: "
-            + "、".join(_inert(p) for p in top)
+            + "、".join(_inert(p) for p in labels)
             + "。",
-            f"[暫定対処] 上位プロセス ({_inert(top[0] if top else '不明')}) を"
+            f"[暫定対処] 上位プロセス ({_inert(labels[0] if labels else '不明')}) を"
             "確認してください: `top -H` または `ps -eLf | grep -F -- "
             + (_shq(top[0]) if top else "<プロセス名>")
             + "` でスレッドレベルのCPU使用率を確認できます。"
