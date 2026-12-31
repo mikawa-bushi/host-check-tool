@@ -1251,7 +1251,7 @@ class TestSchema7:
             rows = store.rows("disk_samples")
 
         version, columns = _version_and_columns(path)
-        assert version == "7"
+        assert version == str(storage.SCHEMA_VERSION)
         assert "fs_uuid" in columns
         assert len(rows) == 181
         assert {r["used"] for r in rows} == {40 * _GiB}
@@ -1306,7 +1306,7 @@ class TestSchema7:
 
         monkeypatch.setattr(sqlite3, "connect", connect)
         version, columns = _version_and_columns(path)
-        assert version == "7"
+        assert version == str(storage.SCHEMA_VERSION)
         assert "fs_uuid" in columns
 
 

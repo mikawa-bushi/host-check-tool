@@ -317,7 +317,7 @@ class TestRecordingHoles:
             _sys_rows(store, start, start + 9 * _HOUR, 60.0)
             stamps = [start + k * 600 for k in range(54)]
             _proc_samples(store, proc_id, stamps)
-            store.buffer("proc_counts", [(ts, 300, zombies) for ts in stamps])
+            store.buffer("proc_counts", [(ts, 300, zombies, None) for ts in stamps])
             store.flush(reason="synth")
         diag = Engine(ProcdiagConfig()).run(store, only=["ZOMBIE-01"])
         store.close()

@@ -46,7 +46,7 @@ from .core.util import MiB, parse_duration, storable_text
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _Migration = Union[str, Callable[[sqlite3.Connection], None]]
 
@@ -118,6 +118,7 @@ _MIGRATIONS: Dict[int, List[_Migration]] = {
     # without it.
     6: [_add_column("disk_samples", "avail", "INTEGER")],
     7: [_add_column("disk_samples", "fs_uuid", "TEXT")],
+    8: [_add_column("proc_counts", "oom_kills", "INTEGER")],
 }
 
 
@@ -257,8 +258,10 @@ CREATE TABLE IF NOT EXISTS thermal_samples (
 );
 
 -- プロセス数・ゾンビ数 (Tier-2b の走査ごと)
+-- oom_kills は走査を始めたときの、起動してからの OOM の強制終了の累計
+-- (/proc/vmstat の oom_kill)。読めないときは NULL
 CREATE TABLE IF NOT EXISTS proc_counts (
-  ts REAL PRIMARY KEY, total INTEGER, zombies INTEGER
+  ts REAL PRIMARY KEY, total INTEGER, zombies INTEGER, oom_kills INTEGER
 );
 -- systemd サービスの自動再起動 / failed 遷移
 CREATE TABLE IF NOT EXISTS service_events (
@@ -388,7 +391,7 @@ TABLE_COLUMNS: Dict[str, List[str]] = {
         "cpu_freq_cur_mhz",
         "cpu_freq_max_mhz",
     ],
-    "proc_counts": ["ts", "total", "zombies"],
+    "proc_counts": ["ts", "total", "zombies", "oom_kills"],
     "service_events": ["ts", "unit", "kind", "n_restarts", "result"],
     "kernel_events": ["ts", "kind", "message"],
     # A sampler's read position, committed in the same flush as its rows.

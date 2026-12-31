@@ -828,8 +828,13 @@ def _suspected_kill(ev: Evidence) -> tuple[str, str]:
     lifetime = _inert(ev["lifetime_minutes"])
     last_rss = _inert(ev["last_rss_mb"])
     crisis = f"{_inert(ev['crisis_indicator'])}={_inert(ev['crisis_value'])}"
+    what = (
+        "メモリが足りないときのプロセスの消滅"
+        if "oom_daemon" in ev
+        else "OOM Killer によるプロセス強制終了"
+    )
     detected = (
-        "[検出] OOM Killer によるプロセス強制終了を検出 — "
+        f"[検出] {what}を検出 — "
         f"{_oom_process(ev)} が消滅 (最終 RSS {last_rss} MB / 推定合計メモリ "
         f"{_inert(mem_total)} MB、生存期間 {lifetime} 分"
     )
@@ -841,6 +846,13 @@ def _suspected_kill(ev: Evidence) -> tuple[str, str]:
     detected += f")。消滅直前の危機指標: {crisis}。"
     if "journal_line" in ev:
         detected += "カーネルログ照合: 一致 (confidence=HIGH)。"
+    if "oom_daemon" in ev:
+        daemon = _inert(ev["oom_daemon"])
+        detected += (
+            "カーネルが数えた強制終了の回数は、この前後で増えていません。"
+            f"このホストで動いていた {daemon} が終了させたか、普通に終わったものです。"
+            f"`journalctl | grep -i -- {_shq(ev['oom_daemon'])}` で確かめてください。"
+        )
 
     min_lifetime = f"{ev['min_lifetime_minutes']:g}"
     grounds = (

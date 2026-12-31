@@ -28,7 +28,9 @@ Key design choices:
 * **process counts** — each scan also emits one ``proc_counts`` row (processes
   scanned, zombies).  The state comes from ``/proc/<pid>/stat``, which
   ``cpu_percent()`` already parses inside ``oneshot()``, so it is free; it lets
-  ZOMBIE-01 count real zombies instead of approximating them.
+  ZOMBIE-01 count real zombies instead of approximating them.  The row also
+  holds the kernel's count of OOM kills (``/proc/vmstat``), with which
+  OOM-KILL-01 tells a program that ended from one that was killed.
 * **FD limits** — when a PID is first seen its RLIMIT_NOFILE is recorded on the
   identity (``record_fd_limits``), so FD-LEAK-01 extrapolates to the process's
   real limit rather than a guessed 1024/4096.
@@ -66,6 +68,19 @@ class _Reading(NamedTuple):
     num_fds: Optional[int]
     io: Optional[Tuple[int, int]]  # cumulative (read_bytes, write_bytes)
     status: Optional[str]  # psutil.STATUS_* ("zombie", "running", ...)
+
+
+def _oom_kills(proc_root: Path) -> Optional[int]:
+    """How many processes the kernel killed for memory since boot, or None.
+
+    Counts the kills of a cgroup at its limit too.  Any user may read it, unlike
+    the kernel log.  Linux 4.13 added the line.
+    """
+    with suppress(OSError, ValueError):
+        for line in (proc_root / "vmstat").read_bytes().splitlines():
+            if line.startswith(b"oom_kill "):
+                return int(line.split()[1])
+    return None
 
 
 def _read_pss_bytes(smaps_rollup: Path) -> Optional[int]:
@@ -183,6 +198,9 @@ class ProcessSampler(Sampler):
     def collect(self, ctx: RunContext) -> list[SampleBatch]:
         """Scan all processes; return ``proc_samples`` rows + a ``proc_counts`` row."""
         ts = time.time()
+        # Before any process is read: a kill counted here came before every
+        # process this scan still finds alive.
+        oom_kills = _oom_kills(ctx.proc_root)
         rows: list[tuple] = []
         zombies = 0
         read_fds = self._should_read_fds(ctx)
@@ -255,7 +273,13 @@ class ProcessSampler(Sampler):
             if key[1] not in self._pid_cache:
                 del self._prev_io[key]
 
-        counts = make_row("proc_counts", ts=ts, total=len(rows), zombies=zombies)
+        counts = make_row(
+            "proc_counts",
+            ts=ts,
+            total=len(rows),
+            zombies=zombies,
+            oom_kills=oom_kills,
+        )
         return [
             SampleBatch(table="proc_samples", rows=rows),
             SampleBatch(table="proc_counts", rows=[counts]),

@@ -363,7 +363,7 @@ class TestProcessSampler:
         batches = sampler.collect(ctx)
         assert [b.table for b in batches] == ["proc_samples", "proc_counts"]
         assert len(batches[0].rows) > 0
-        ((_ts, total, zombies),) = batches[1].rows
+        ((_ts, total, zombies, _oom_kills),) = batches[1].rows
         assert total == len(batches[0].rows) and 0 <= zombies <= total
 
     def test_zombies_counted_and_fd_limits_recorded(self):
@@ -384,9 +384,29 @@ class TestProcessSampler:
         ):
             batches = sampler.collect(ctx)
 
-        assert batches[1].rows[0][1:] == (2, 1)  # total, zombies
+        assert batches[1].rows[0][1:3] == (2, 1)  # total, zombies
         # Both PIDs share one identity ("worker"), so the limit is recorded once.
         assert len(recorded) == 1 and recorded[0][1:] == (1024, 524288)
+
+    @pytest.mark.parametrize(
+        "vmstat, expected",
+        [
+            ("pgfault 9\noom_kill 68\nzone_reclaim_success 0\n", 68),
+            ("pgfault 9\n", None),  # before Linux 4.13
+            (None, None),
+        ],
+    )
+    def test_each_scan_records_the_kernels_count_of_oom_kills(
+        self, tmp_path, vmstat, expected
+    ):
+        if vmstat is not None:
+            (tmp_path / "vmstat").write_text(vmstat)
+        sampler, _ = self._sampler()
+
+        with patch("psutil.pids", return_value=[]):
+            batches = sampler.collect(_make_ctx(proc_root=tmp_path))
+
+        assert batches[1].rows[0][3] == expected
 
     def test_a_restart_with_another_fd_limit_is_recorded(self):
         recorded: list[tuple[int, int]] = []
