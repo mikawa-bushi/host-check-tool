@@ -252,10 +252,16 @@ def _check_memory(
 
     sw = psutil.swap_memory()
     if sw.total:
+        status = _level(sw.percent, _SWAP_WARN_PCT)
+        hint = (
+            "`vmstat 1` の si / so が 0 のままなら、急ぎの問題ではありません "
+            "(前に移した分が残っているだけです)。0 でない値が続くなら、メモリが不足しています"
+        )
         items.append(
             item(
-                _level(sw.percent, _SWAP_WARN_PCT),
+                status,
                 f"使用 {humanize_bytes(sw.used)} / {humanize_bytes(sw.total)} ({sw.percent:.0f}%)",
+                _advice(status, hint),
                 name="swap",
                 label="スワップ",
             )
@@ -503,6 +509,10 @@ def _check_kernel_log(item: _Item) -> List[SnapshotItem]:
     if not events:
         return [item(OK, "異常なし")]
     counts = Counter(e.kind for e in events)
+    # The kernel logs three lines for a kill.
+    kills = kernlog.oom_kills((e.ts, e.message) for e in events)
+    if kills:
+        counts["oom"] = len(kills)
     status = min(
         (KERNEL_SEVERITY.get(k, Severity.WARNING).value for k in counts),
         key=STATUSES.index,

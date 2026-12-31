@@ -137,8 +137,9 @@ class TestChecks:
         sw = namedtuple("sw", "total used percent")
         monkeypatch.setattr(snap.psutil, "virtual_memory", lambda: vm(100, 3))
         monkeypatch.setattr(snap.psutil, "swap_memory", lambda: sw(100, 85, 85.0))
-        st = _statuses(snap._check_memory(ProcdiagConfig(), tmp_path))
-        assert st == {"memory": "critical", "swap": "warning"}
+        items = snap._check_memory(ProcdiagConfig(), tmp_path)
+        assert _statuses(items) == {"memory": "critical", "swap": "warning"}
+        assert "vmstat 1" in items[1].hint
 
     def test_cpu_psi_threshold_follows_overrides(self, tmp_path):
         root = _pressure_root(tmp_path, "cpu", 35.0)
@@ -170,6 +171,40 @@ class TestChecks:
         assert items["zombies"].status == "warning"
         assert items["top_cpu"].detail.startswith("hog(pid 999) 95%")
         assert items["top_rss"].detail.startswith("hog(pid 999) 1.0GB")
+
+    def test_kernel_log_counts_a_kill_once_not_its_three_lines(self, monkeypatch):
+        def kill(ts, pid):
+            return [
+                KernelEvent(ts, "oom", "python invoked oom-killer: gfp_mask=0xcc0"),
+                KernelEvent(
+                    ts,
+                    "oom",
+                    "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/app,"
+                    f"task_memcg=/app,task=python,pid={pid},uid=1000",
+                ),
+                KernelEvent(
+                    ts + 0.1,
+                    "oom",
+                    "Memory cgroup out of memory: Killed process "
+                    f"{pid} (python) total-vm:4kB, anon-rss:4kB",
+                ),
+            ]
+
+        events = [*kill(1.0, 41), *kill(9.0, 42)]
+        monkeypatch.setattr(snap.kernlog, "read_events", lambda since: (events, None))
+
+        (item,) = snap._check_kernel_log()
+
+        assert item.detail == "OOM Killer 2件"
+
+    def test_kernel_log_keeps_an_oom_that_names_no_victim(self, monkeypatch):
+        line = "Out of memory and no killable processes..."
+        events = [KernelEvent(1.0, "oom", line)]
+        monkeypatch.setattr(snap.kernlog, "read_events", lambda since: (events, None))
+
+        (item,) = snap._check_kernel_log()
+
+        assert item.detail == "OOM Killer 1件"
 
     def test_kernel_log_severity_and_unreadable(self, monkeypatch):
         monkeypatch.setattr(

@@ -103,14 +103,6 @@ class _ProcessSpan(NamedTuple):
     last_ts: float
 
 
-class _Kill(NamedTuple):
-    """A kill the kernel recorded, from the one or two lines it logs for it."""
-
-    ts: float
-    victim: kernlog.OomVictim
-    line: str
-
-
 class _Suspect(NamedTuple):
     """A program that disappeared as one killed for memory would.
 
@@ -142,39 +134,19 @@ class _Scans(NamedTuple):
         return self.times[i] if i < len(self.times) else None
 
 
-# The kernel logs up to two lines for a kill, and journald may stamp them late
-# while memory is short.  A PID is not used again this soon.
-_SAME_KILL_SECONDS = 60.0
-
-
-def _recorded_kills(store: "Storage", window: Window) -> list[_Kill]:
+def _recorded_kills(store: "Storage", window: Window) -> list[kernlog.OomKill]:
     """Every kill the recorded kernel lines name, oldest first."""
     if not store.has_table("kernel_events"):
         return []
-    kills: list[_Kill] = []
-    latest: dict[int, int] = {}  # PID -> index of its last kill
-    for row in store.rows(
-        "kernel_events",
-        since=window.start_ts,
-        until=store.events_end(window.end_ts),
-        where="kind = 'oom'",
-    ):
-        victim = kernlog.oom_victim(row["message"])
-        if victim is None:
-            continue
-        i = latest.get(victim.pid)
-        if i is None or row["ts"] - kills[i].ts > _SAME_KILL_SECONDS:
-            latest[victim.pid] = len(kills)
-            kills.append(_Kill(row["ts"], victim, row["message"]))
-            continue
-        first = kills[i].victim
-        victim = victim._replace(
-            rss=victim.rss or first.rss,
-            cgroup_limit=victim.cgroup_limit or first.cgroup_limit,
-            cgroup=victim.cgroup or first.cgroup,
+    return kernlog.oom_kills(
+        (row["ts"], row["message"])
+        for row in store.rows(
+            "kernel_events",
+            since=window.start_ts,
+            until=store.events_end(window.end_ts),
+            where="kind = 'oom'",
         )
-        kills[i] = _Kill(kills[i].ts, victim, row["message"])
-    return kills
+    )
 
 
 def _scans(store: "Storage", window: Window, sys_rows: list) -> _Scans:
@@ -364,7 +336,7 @@ class OomKillRule(Rule):
             self._try_elevate_confidence(finding)
         return findings + suspicions
 
-    def _most_telling(self, kills: list[_Kill]) -> list[_Kill]:
+    def _most_telling(self, kills: list[kernlog.OomKill]) -> list[kernlog.OomKill]:
         """At most ``max_findings`` of *kills*, the largest of each program first."""
         nth: Counter = Counter()
         ranked = []
@@ -376,7 +348,11 @@ class OomKillRule(Rule):
         return [kill for _, kill in ranked[: self.max_findings]]
 
     def _suspects(
-        self, scans: _Scans, kills: list[_Kill], sys_rows: list, window: Window
+        self,
+        scans: _Scans,
+        kills: list[kernlog.OomKill],
+        sys_rows: list,
+        window: Window,
     ) -> list[_Suspect]:
         """The programs that may have been killed unrecorded, whatever their size."""
         killed_at: dict[int, list[float]] = {}
@@ -423,7 +399,7 @@ class OomKillRule(Rule):
     def _kill_finding(
         self,
         store: "Storage",
-        kill: _Kill,
+        kill: kernlog.OomKill,
         scans: _Scans,
         sys_rows: list,
         identities: dict[int, "ProcIdentity"],
@@ -550,7 +526,7 @@ class OomKillRule(Rule):
         }
 
     def _victims_sample(
-        self, store: "Storage", kill: _Kill, scans: _Scans, window: Window
+        self, store: "Storage", kill: kernlog.OomKill, scans: _Scans, window: Window
     ) -> tuple[Optional[_ProcessSpan], int]:
         """The killed process up to its last sample before the kill, and its RSS.
 

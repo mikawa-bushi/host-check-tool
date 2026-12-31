@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Iterable, List, NamedTuple, Optional, Tuple
 
 from .systemd import run_with_stderr
 
@@ -132,6 +132,42 @@ def oom_victim(message: str) -> Optional[OomVictim]:
         cgroup = m["cgroup"]
         return OomVictim(int(m["pid"]), m["name"], 0, cgroup is not None, cgroup)
     return None
+
+
+class OomKill(NamedTuple):
+    """A kill the kernel logged, from the one or two lines that name its victim."""
+
+    ts: float
+    victim: OomVictim
+    line: str
+
+
+# journald may stamp the lines of one kill late while memory is short.  A PID is
+# not used again this soon.
+_SAME_KILL_SECONDS = 60.0
+
+
+def oom_kills(lines: Iterable[Tuple[float, str]]) -> List[OomKill]:
+    """Every kill that *lines*, ``(ts, message)`` in time order, name."""
+    kills: List[OomKill] = []
+    latest: dict[int, int] = {}  # PID -> index of its last kill
+    for ts, message in lines:
+        victim = oom_victim(message)
+        if victim is None:
+            continue
+        i = latest.get(victim.pid)
+        if i is None or ts - kills[i].ts > _SAME_KILL_SECONDS:
+            latest[victim.pid] = len(kills)
+            kills.append(OomKill(ts, victim, message))
+            continue
+        first = kills[i].victim
+        victim = victim._replace(
+            rss=victim.rss or first.rss,
+            cgroup_limit=victim.cgroup_limit or first.cgroup_limit,
+            cgroup=victim.cgroup or first.cgroup,
+        )
+        kills[i] = OomKill(kills[i].ts, victim, message)
+    return kills
 
 
 def classify(message: str) -> Optional[str]:
