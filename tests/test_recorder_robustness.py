@@ -267,7 +267,7 @@ class TestWhatTheStopWritesStaysPinned:
 
     def test_close_releases_the_connection_when_the_last_flush_fails(self, tmp_path):
         store = Storage(tmp_path / "close.db")
-        store.buffer("proc_counts", [(time.time(), 1, 0)])
+        store.buffer("proc_counts", [(time.time(), 1, 0, None)])
         store.conn.execute("PRAGMA query_only=ON")
 
         with pytest.raises(sqlite3.Error):

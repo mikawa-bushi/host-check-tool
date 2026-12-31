@@ -69,6 +69,16 @@ class _Recording:
     def kernel(self, at, *lines):
         self.store.buffer("kernel_events", [(self.t0 + at, "oom", x) for x in lines])
 
+    def oom_counts(self, count, *, step=10):
+        """The kernel's count of kills at each scan: *count* of its second."""
+        self.store.buffer(
+            "proc_counts",
+            [
+                (self.t0 + i, 100, 0, count(i))
+                for i in self._recorded(0, self.end, step)
+            ],
+        )
+
     def session(self, start, end):
         self.store.conn.execute(
             "INSERT INTO sessions (started_ts, boot_time, hostname, "
@@ -358,3 +368,87 @@ class TestJournalNamesOnePid:
             4242: Confidence.HIGH,
             5151: Confidence.MEDIUM,
         }
+
+
+class TestTheKernelsOwnCount:
+    """``proc_counts.oom_kills`` tells a program that ended from one killed."""
+
+    @staticmethod
+    def _vanished(tmp_path, **options):
+        """A 4 GiB program gone after its scan at 3600 s, in a crisis."""
+        rec = _Recording(tmp_path, crisis=(3500, 3650), **options)
+        rec.run("batch", 700, 0, 3600)
+        return rec
+
+    def test_a_program_that_ended_while_nothing_was_killed_is_no_finding(
+        self, tmp_path
+    ):
+        rec = self._vanished(tmp_path)
+        rec.oom_counts(lambda i: 68)
+
+        assert rec.diagnose() == []
+
+    @pytest.mark.parametrize(
+        "counted_from",
+        [3610, 3620, 3600, 3560],
+        ids=[
+            "before the scan that missed it",
+            "during the scan that missed it",
+            "during the last scan that saw it",
+            "still dying when last seen",
+        ],
+    )
+    def test_a_program_that_vanished_as_the_count_rose_is_suspected(
+        self, tmp_path, counted_from
+    ):
+        rec = self._vanished(tmp_path)
+        rec.oom_counts(lambda i: 68 + (i >= counted_from))
+
+        (f,) = rec.diagnose()
+
+        assert f.subject == "batch"
+        assert "oom_daemon" not in f.evidence
+
+    @pytest.mark.parametrize("known", [None, "column missing"])
+    def test_without_a_count_the_suspicion_stays(self, tmp_path, known):
+        rec = self._vanished(tmp_path)
+        if known is None:
+            rec.oom_counts(lambda i: None)
+        else:
+            rec.store.conn.execute("ALTER TABLE proc_counts DROP COLUMN oom_kills")
+
+        (f,) = rec.diagnose()
+
+        assert f.subject == "batch"
+
+    def test_a_zombie_was_killed_when_it_was_last_alive(self, tmp_path):
+        rec = _Recording(tmp_path, crisis=(3500, 3900))
+        rec.run("batch", 700, 0, 3300)
+        rec.run("batch", 700, 3310, 3600, rss=0)  # killed, not reaped until then
+        rec.oom_counts(lambda i: 68 + (i >= 3310))
+
+        (f,) = rec.diagnose()
+
+        assert f.subject == "batch"
+
+    def test_the_count_of_another_boot_says_nothing(self, tmp_path):
+        rec = _Recording(tmp_path, crisis=(3500, 3650), stopped=(3300, 3570))
+        rec.run("batch", 700, 0, 3600)
+        rec.session(0, 3300)
+        rec.session(3570, rec.end)
+        rec.oom_counts(lambda i: 1)  # 1 before the reboot, and 1 since
+
+        (f,) = rec.diagnose()
+
+        assert f.subject == "batch"
+
+    def test_a_userspace_oom_daemon_is_named(self, tmp_path):
+        rec = self._vanished(tmp_path)
+        rec.run("systemd-oomd", 60, 0, rec.end, rss=5 * _MiB)
+        rec.oom_counts(lambda i: 68)
+
+        (f,) = rec.diagnose()
+
+        assert f.evidence["oom_daemon"] == "systemd-oomd"
+        assert "動いていた systemd-oomd が終了させたか" in f.proposal
+        assert "OOM Killer によるプロセス強制終了を検出" not in f.proposal

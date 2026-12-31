@@ -582,3 +582,18 @@ def test_record_spike_and_write_meta(tmp_db):
     assert tmp_db.meta()["hostname"] == "edge-01"
     (spike,) = tmp_db.rows("spike_events")
     assert spike["trigger_type"] == "cpu"
+
+
+def test_a_write_open_of_schema_7_adds_the_oom_count_and_keeps_the_rows(tmp_path):
+    path = tmp_path / "v7.db"
+    with Storage(path) as store:
+        store.set_meta("schema_version", "7")
+        store.conn.execute("ALTER TABLE proc_counts DROP COLUMN oom_kills")
+        store.conn.execute("INSERT INTO proc_counts VALUES (1.0, 300, 2)")
+        store.conn.commit()
+
+    with Storage(path, read_only=True) as store:
+        assert not store.has_column("proc_counts", "oom_kills")
+    with Storage(path) as store:
+        assert [tuple(r) for r in store.rows("proc_counts")] == [(1.0, 300, 2, None)]
+        assert store.meta()["schema_version"] == str(SCHEMA_VERSION)

@@ -39,6 +39,12 @@ OOM-KILL-01 design:
       ``mem_available < 5% of mem_total``.
    d. The RSS of its last sample is >= 1% of estimated total memory
       (``mem_used + mem_available`` from the nearest sys_sample).
+   e. The kernel's count of OOM kills (``proc_counts.oom_kills``) rose between
+      a minute before the last scan that saw it alive and the scan after the
+      one that missed it, or was not recorded.  With the count unchanged the program ended for
+      another reason, such as finishing its work.  A userspace OOM daemon
+      kills without the kernel counting it: where one ran, the suspicion stays
+      and names it.
 3. ``max_findings`` in all: the kernel's kills first, the largest of each program
    before the second of any, so a crash loop does not hide another victim; then
    the suspicions by last RSS.  The first finding says how many kills were left
@@ -106,11 +112,12 @@ class _ProcessSpan(NamedTuple):
 class _Suspect(NamedTuple):
     """A program that disappeared as one killed for memory would.
 
-    ``span`` is its last process; ``program_lifetime`` runs from the first
-    sample of the program.
+    ``span`` is its last process, ``missed_at`` the first scan without it;
+    ``program_lifetime`` runs from the first sample of the program.
     """
 
     span: _ProcessSpan
+    missed_at: float
     program_lifetime: float
     mem_total: int
     crisis: dict
@@ -187,12 +194,14 @@ def _scans(store: "Storage", window: Window, sys_rows: list) -> _Scans:
 
 def _last_rss(
     store: "Storage", spans: list[_ProcessSpan]
-) -> dict[tuple[int, int], int]:
-    """RSS of each process's last sample that has one, by ``(proc_id, pid)``.
+) -> dict[tuple[int, int], tuple[int, float]]:
+    """RSS and time of each process's last sample that has an RSS, by
+    ``(proc_id, pid)``.
 
-    A process that never had one (a kernel thread) is left out.
+    A zombie has none, so that is when the process was last seen alive.  One
+    that never had an RSS (a kernel thread) is left out.
     """
-    found: dict[tuple[int, int], int] = {}
+    found: dict[tuple[int, int], tuple[int, float]] = {}
     without: list[_ProcessSpan] = []
     for span in spans:
         row = store.conn.execute(
@@ -200,14 +209,14 @@ def _last_rss(
             (span.last_ts, span.proc_id, span.pid),
         ).fetchone()
         if row["rss"] is not None and row["rss"] > 0:
-            found[span.proc_id, span.pid] = int(row["rss"])
+            found[span.proc_id, span.pid] = int(row["rss"]), span.last_ts
         else:
             without.append(span)
     if without:
         # One pass over the table for all of them.  A search back in time for
         # each would read it all again for every kernel thread.
         wanted = ", ".join(f"({span.proc_id}, {span.pid})" for span in without)
-        for proc_id, pid, _ts, rss in store.conn.execute(
+        for proc_id, pid, ts, rss in store.conn.execute(
             # SQLite takes the bare rss from the row that has the MAX(ts).  The
             # index holds no rss, so going through it is slower than the table.
             "SELECT proc_id, pid, MAX(ts), rss FROM proc_samples NOT INDEXED "
@@ -215,8 +224,44 @@ def _last_rss(
             "GROUP BY proc_id, pid",
             (max(span.last_ts for span in without),),
         ):
-            found[proc_id, pid] = int(rss)
+            found[proc_id, pid] = int(rss), ts
     return found
+
+
+# Programs that kill for memory themselves, before the kernel has to.
+_OOM_DAEMONS = frozenset({"systemd-oomd", "earlyoom", "nohang", "oomd"})
+
+
+# How long a killed process may still look alive: a large one takes a while to
+# give its memory back when the host is short of it.
+_DYING_SECONDS = 60.0
+
+
+def _kernel_killed_none(
+    store: "Storage", scans: _Scans, suspect: _Suspect, alive_ts: float
+) -> bool:
+    """Whether the kernel's own count rules out that it killed *suspect*.
+
+    *alive_ts* is the last scan that saw it alive.  The count is read as a scan
+    starts, so the scan that missed the process may have read it just before the
+    kill: the next one decides.  False when the count was not recorded on both
+    sides, in one stretch of recording (the count starts anew at each boot).
+    """
+    i = bisect.bisect_right(scans.times, alive_ts - _DYING_SECONDS)
+    after = scans.next_after(suspect.missed_at)
+    if i == 0 or after is None or not store.has_column("proc_counts", "oom_kills"):
+        return False
+    before = scans.times[i - 1]
+    if scans.unbroken_until(before, after) < after:
+        return False
+    count = {
+        ts: next(
+            (r["oom_kills"] for r in store.rows("proc_counts", since=ts, until=ts)),
+            None,
+        )
+        for ts in (before, after)
+    }
+    return count[before] is not None and count[before] == count[after]
 
 
 @register
@@ -228,6 +273,7 @@ class OomKillRule(Rule):
     vanished while the recording went on, have no process left, have been
     recorded for ``min_lifetime_s``, and ``sys_samples`` must show
     memory-crisis indicators around the disappearance of its last process.
+    The kernel's count of its kills, when it was recorded, must have risen.
 
     An optional ``journalctl`` probe (``_read_oom_journal``) can elevate
     such a suspicion from MEDIUM to HIGH when an OOM-kill log line names its
@@ -253,7 +299,10 @@ class OomKillRule(Rule):
         "プログラムが最初の記録から 10 分以上動いていれば (最後のプロセスが 10 分に"
         "満たなくても)、最後のプロセスの消滅タイミングと sys_samples のメモリ危機指標"
         "(psi_mem_full10 / 1 MiB 以上の swap_out / mem_available 急減)の相関で"
-        "OOM kill を検出する。記録が止まるまで動いていたプログラムは、消えたとは見ない"
+        "OOM kill を検出する。記録が止まるまで動いていたプログラムは、消えたとは見ない。"
+        "カーネルが数えた強制終了の累計 (/proc/vmstat の oom_kill) がその前後で"
+        "増えていなければ、ほかの理由で終わったとみなして出さない"
+        " (systemd-oomd などが動いていたときは、その可能性として出す)"
     )
     why = (
         "OOM Killer はカーネルが物理メモリを使い果たしたときに起動し、"
@@ -323,17 +372,30 @@ class OomKillRule(Rule):
 
         suspects = self._suspects(scans, kills, sys_rows, window)
         last_rss = _last_rss(store, [s.span for s in suspects])
+        ran = {identities[p].name for p, _pid in scans.spans if p in identities}
+        daemon = min(ran & _OOM_DAEMONS, default=None)
         suspicions = []
         for suspect in suspects:
-            rss = last_rss.get((suspect.span.proc_id, suspect.span.pid), 0)
+            rss, alive_ts = last_rss.get(
+                (suspect.span.proc_id, suspect.span.pid), (0, suspect.span.last_ts)
+            )
             # --- Condition d: process was a significant memory consumer ---
-            if rss >= suspect.mem_total * self.min_rss_fraction:
-                identity = identities.get(suspect.span.proc_id)
-                suspicions.append(self._suspicion(suspect, rss, identity, window))
+            if rss < suspect.mem_total * self.min_rss_fraction:
+                continue
+            # --- Condition e: the kernel may have killed it, or a daemon ---
+            not_the_kernel = _kernel_killed_none(store, scans, suspect, alive_ts)
+            if not_the_kernel and daemon is None:
+                continue
+            identity = identities.get(suspect.span.proc_id)
+            finding = self._suspicion(suspect, rss, identity, window)
+            if not_the_kernel:
+                finding.evidence["oom_daemon"] = daemon
+            suspicions.append(finding)
         suspicions.sort(key=lambda f: f.evidence["last_rss_bytes"], reverse=True)
         suspicions = suspicions[: self.max_findings - len(findings)]
         for finding in suspicions:
-            self._try_elevate_confidence(finding)
+            if "oom_daemon" not in finding.evidence:
+                self._try_elevate_confidence(finding)
         return findings + suspicions
 
     def _most_telling(self, kills: list[kernlog.OomKill]) -> list[kernlog.OomKill]:
@@ -393,7 +455,15 @@ class OomKillRule(Rule):
             # --- Condition c: memory crisis correlated with disappearance ---
             mem_total, crisis = self._memory_around(last_ts, sys_rows)
             if mem_total and crisis:
-                suspects.append(_Suspect(span, program_lifetime, mem_total, crisis))
+                suspects.append(
+                    _Suspect(
+                        span,
+                        missed_at,
+                        program_lifetime,
+                        mem_total,
+                        crisis,
+                    )
+                )
         return suspects
 
     def _kill_finding(
