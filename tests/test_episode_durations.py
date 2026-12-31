@@ -513,6 +513,120 @@ class TestSinglecoreEpisodes:
         assert f.evidence["top_processes"] == ["pinned", "other", "logger", "pool"]
         store.close()
 
+    @staticmethod
+    def _busy_host(tmp_path, names, busy, *, quiet=lambda m: False, minutes=30):
+        """An 8-core host at 90 % CPU, but 20 % in the minutes *quiet* names.
+
+        *busy* maps ``(proc_id, pid)`` to its CPU % in minute ``m``.
+        """
+        store = make_db(tmp_path)
+        store.write_meta({"cpu_count": "8"})
+        _register(store, *names)
+        store.buffer(
+            "sys_samples",
+            [
+                _sys(_T0 + i, cpu=20.0 if quiet(i // 60) else 90.0, core=100.0)
+                for i in range(60 * minutes)
+            ],
+        )
+        store.buffer(
+            "proc_pid_rollup_1m",
+            [
+                make_row(
+                    "proc_pid_rollup_1m",
+                    ts_min=_T0 + 60 * m,
+                    proc_id=proc_id,
+                    pid=pid,
+                    cpu_avg=cpu(m),
+                    cpu_max=cpu(m),
+                    rss_avg=100 * _MiB,
+                    rss_max=100 * _MiB,
+                    fds_max=4,
+                    threads_max=2,
+                )
+                for (proc_id, pid), cpu in busy.items()
+                for m in range(minutes)
+                if cpu(m) is not None
+            ],
+        )
+        store.flush(reason="synth")
+        return store
+
+    @pytest.mark.parametrize(
+        "quiet",
+        [lambda m: False, lambda m: m < 12, lambda m: m < 16, lambda m: m % 10 < 5],
+        ids=["never", "too short", "long enough", "off and on"],
+    )
+    def test_a_runaway_loop_is_reported_once_whatever_else_runs(self, tmp_path, quiet):
+        busy = {
+            (1, 101): lambda m: 99.0,
+            (2, 200): lambda m: 30.0 if quiet(m) else 580.0,
+        }
+        store = self._busy_host(tmp_path, ["loop", "build"], busy, quiet=quiet)
+        store.conn.execute(
+            "UPDATE proc_registry SET name = 'python3', "
+            "cmdline_sample = 'python3 /opt/app/poll.py --id 2' WHERE proc_id = 1"
+        )
+        store.conn.commit()
+
+        (f,) = _run(store, "CPU-SINGLECORE-01")
+
+        assert f.subject == "python3"
+        assert f.evidence["duration_minutes"] == 30
+        assert f.summary.startswith("python3 poll.py (PID 101): CPU 1 コア分")
+        assert "ps -o pid,etime,args -p 101" in f.proposal
+        assert "py-spy" in f.proposal
+        store.close()
+
+    @pytest.mark.parametrize(
+        "busy",
+        [
+            {(1, 100 + k): lambda m: 99.0 for k in range(2)},
+            {(1, 101): lambda m: 99.0, (1, 102): lambda m: 60.0},
+            {(1, 101): lambda m: 320.0},
+            {(1, 101): lambda m: 80.0},
+            {(1, 101): lambda m: 99.0 if m < 14 else None},
+            {(1, 101): lambda m: 99.0 if m % 10 < 8 else 5.0},
+            {
+                (1, 100 + k): lambda m, k=k: 99.0 if m // 5 == k else None
+                for k in range(6)
+            },
+        ],
+        ids=[
+            "two workers",
+            "work shared by two processes",
+            "several threads",
+            "not a whole core",
+            "too short",
+            "pauses",
+            "one process after another",
+        ],
+    )
+    def test_other_work_on_a_busy_host_is_not_a_single_core(self, tmp_path, busy):
+        store = self._busy_host(tmp_path, ["work"], busy)
+
+        assert _run(store, "CPU-SINGLECORE-01") == []
+        store.close()
+
+    def test_one_minute_without_a_scan_does_not_end_a_runaway_loop(self, tmp_path):
+        busy = {(1, 101): lambda m: None if m == 14 else 99.0}
+        store = self._busy_host(tmp_path, ["loop"], busy)
+
+        (f,) = _run(store, "CPU-SINGLECORE-01")
+
+        assert f.evidence["duration_minutes"] == 30
+        store.close()
+
+    def test_a_runaway_loop_is_judged_only_where_the_raw_samples_are(self, tmp_path):
+        store = self._busy_host(tmp_path, ["loop"], {(1, 101): lambda m: 99.0})
+        store.conn.execute("DELETE FROM sys_samples WHERE ts < ?", (_T0 + 600,))
+        store.conn.commit()
+
+        (f,) = _run(store, "CPU-SINGLECORE-01")
+
+        assert f.evidence["duration_minutes"] == 20
+        store.close()
+
     def test_a_recording_gap_ends_the_episode(self, tmp_path):
         store = make_db(tmp_path)
         rows = [_core_rows(_T0 + i, 4, True) for i in range(600)]

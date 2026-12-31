@@ -1483,6 +1483,19 @@ class Storage:
             self._rows_cache[cache_key] = result
         return result
 
+    def proc_cpu_used(
+        self, since: float, until: float
+    ) -> Dict[Tuple[int, Optional[int]], float]:
+        """``{(proc_id, pid): cpu}``, each process's ``cpu_avg`` summed over the
+        minutes *since* to *until*.  The pid is None as in :meth:`rows`."""
+        window, params = _window_filter("ts_min", since, until)
+        used = self.conn.execute(
+            f"SELECT proc_id, pid, SUM(cpu_avg) FROM {self._source('proc_rollup_1m')}"
+            f" WHERE cpu_avg IS NOT NULL{window} GROUP BY proc_id, pid",
+            params,
+        )
+        return {(proc_id, pid): cpu for proc_id, pid, cpu in used}
+
     def proc_rollup_columns(
         self, since: float, until: float
     ) -> Dict[Tuple[int, Optional[int]], Dict[str, tuple]]:
