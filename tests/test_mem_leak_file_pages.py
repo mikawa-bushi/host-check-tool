@@ -59,7 +59,9 @@ def _record(
     proc.num_fds.return_value = 3
     proc.io_counters.return_value = SimpleNamespace(read_bytes=0, write_bytes=0)
     proc.rlimit.return_value = (1024, 1024)
-    proc.memory_info.side_effect = lambda: SimpleNamespace(rss=sum(memory(minute)))
+    proc.memory_info.side_effect = lambda: SimpleNamespace(
+        rss=sum(memory(minute)), text=4096
+    )
     monkeypatch.setattr(psutil, "pids", lambda: [pid])
     monkeypatch.setattr(psutil, "Process", lambda pid: proc)
     sampler = ProcessSampler(resolve_proc=store.proc_id_for)

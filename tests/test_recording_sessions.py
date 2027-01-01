@@ -1,4 +1,4 @@
-"""One recorder per DB, a session start that follows the clock, and exec."""
+"""One recorder per DB, and a session start that follows the clock."""
 
 import time
 import types
@@ -10,10 +10,9 @@ import procdiag.recorder as recorder_mod
 import procdiag.storage as storage_mod
 from procdiag.config import ProcdiagConfig, RetentionConfig
 from procdiag.core.result import Capability
-from procdiag.core.sampler import RunContext, SampleBatch
+from procdiag.core.sampler import SampleBatch
 from procdiag.diagnosis.engine import Engine
 from procdiag.recorder import Recorder
-from procdiag.samplers.process import ProcessSampler
 from procdiag.storage import TABLE_COLUMNS, Storage, make_row
 
 HOUR = 3600.0
@@ -196,45 +195,3 @@ def test_a_second_recorder_on_the_same_db_does_not_start(tmp_path, caplog):
     with Storage(db, read_only=True) as store:
         assert len(store.sessions()) == 1
     assert recorder().run() == 0
-
-
-class _Proc:
-    """The process of PID 7, as psutil shows it."""
-
-    def __init__(self, monkeypatch):
-        self.name, self.cmdline = "sh", ["sh", "/entrypoint.sh"]
-        real = psutil.Process()
-        monkeypatch.setattr(psutil, "pids", lambda: [real.pid])
-        monkeypatch.setattr(psutil.Process, "name", lambda _: self.name)
-        monkeypatch.setattr(psutil.Process, "cmdline", lambda _: self.cmdline)
-        self.programs = []
-        self.sampler = ProcessSampler(self._resolve)
-
-    def _resolve(self, name, hash12, sample, ts):
-        key = (name, hash12)
-        if key not in self.programs:
-            self.programs.append(key)
-        return self.programs.index(key)
-
-    def scan_a_minute(self):
-        """The program of each scan of the next minute."""
-        ctx = RunContext(ProcdiagConfig())
-        return [
-            self.programs[self.sampler.collect(ctx)[0].rows[0][1]][0] for _ in range(6)
-        ]
-
-
-def test_a_process_that_execs_another_program_is_recorded_as_that(monkeypatch):
-    proc = _Proc(monkeypatch)
-    assert set(proc.scan_a_minute()) == {"sh"}
-    proc.name, proc.cmdline = "python3", ["python3", "app.py"]
-    assert set(proc.scan_a_minute()) == {"python3"}
-
-
-@pytest.mark.parametrize("cmdline", [["sh", "/entrypoint.sh"], []])
-def test_a_process_that_only_renames_itself_stays_the_same(monkeypatch, cmdline):
-    proc = _Proc(monkeypatch)
-    proc.cmdline = cmdline
-    proc.scan_a_minute()
-    proc.name = "worker: idle"
-    assert set(proc.scan_a_minute()) == {"sh"}

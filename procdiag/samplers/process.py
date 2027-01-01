@@ -70,10 +70,9 @@ _DENIED_OR_ZOMBIE = (psutil.AccessDenied, psutil.ZombieProcess)
 class _Reading(NamedTuple):
     """Values read for one process inside a single ``oneshot()`` block."""
 
-    name: Optional[str]  # only read for a PID without a cached identity
-    cmdline: list[str]
     cpu: Optional[float]
     rss: Optional[int]
+    code_size: int  # of the program it runs, 0 = unknown
     num_threads: Optional[int]
     num_fds: Optional[int]
     io: Optional[Tuple[int, int]]  # cumulative (read_bytes, write_bytes)
@@ -86,6 +85,23 @@ class _Family(NamedTuple):
     parent: int
     faults: int  # minor page faults, its own and those of the children it waited for
     children_faults: int  # those of the children it waited for
+    stack_start: int = 0  # 0 = hidden: another user's process
+
+
+class _Image(NamedTuple):
+    """What ``exec`` changes and a process that rewrites its own title does not.
+
+    The name and the command line say nothing: both change either way.  Any user
+    may read the code size, but it is the same for two scripts of one
+    interpreter.  The start of the stack is random for each ``exec``, but hidden
+    for another user's process.  0 = unknown.
+    """
+
+    code_size: int
+    stack_start: int
+
+    def replaced_by(self, now: _Image) -> bool:
+        return any(a and b and a != b for a, b in zip(self, now))
 
 
 class _Seen(NamedTuple):
@@ -105,10 +121,13 @@ def _read_family(stat: str) -> Optional[_Family]:
     with suppress(OSError, ValueError, IndexError):
         with open(stat, "rb", buffering=0) as f:
             # The name, in parentheses, may hold spaces and parentheses itself.
-            fields = f.read(4096).rpartition(b")")[2].split(None, 9)
+            fields = f.read(4096).rpartition(b")")[2].split(None, 26)
         children_faults = int(fields[8])
         return _Family(
-            int(fields[1]), int(fields[7]) + children_faults, children_faults
+            parent=int(fields[1]),
+            faults=int(fields[7]) + children_faults,
+            children_faults=children_faults,
+            stack_start=int(fields[25]),
         )
     return None
 
@@ -226,12 +245,12 @@ class ProcessSampler(Sampler):
         self._fd_limits: dict[int, tuple[int, int]] = {}
         # PID -> psutil.Process object cache.
         self._pid_cache: dict[int, psutil.Process] = {}
-        # PID -> (name, proc_id, cmdline hash).  Re-reading them every tick costs
-        # ~1/3 of the scan (M8 measurement), so an exec (a start script that
-        # becomes the program) is looked for about once a minute only.
+        # PID -> (proc_id, the program it runs).  The name and the command line
+        # are read only when one of the two is new: every tick would cost ~1/3
+        # of the scan (M8 measurement).
         # PID reuse within one 10s tick window is accepted, same as the
         # cpu_percent diff baseline.
-        self._identity: dict[int, tuple[str, int, str]] = {}
+        self._identity: dict[int, tuple[int, _Image]] = {}
         # PIDs whose io_counters raised AccessDenied: privileges don't change
         # over a process lifetime, so skip the failing read (and its exception
         # cost — one per process per tick when running non-root) from then on.
@@ -280,12 +299,12 @@ class ProcessSampler(Sampler):
                     first_read=identity is None,
                     boot_time=boot_time,
                 )
-                if identity is None:
-                    proc_id = self._register(pid, proc, reading, ts, ctx)
-                elif reading.name is not None and reading.name != identity[0]:
-                    proc_id = self._renamed(pid, proc, reading, ts, ctx)
+                family = _read_family(f"{proc_root}/{pid}/stat")
+                image = _Image(reading.code_size, family.stack_start if family else 0)
+                if identity is None or identity[1].replaced_by(image):
+                    proc_id = self._register(pid, proc, image, ts, ctx)
                 else:
-                    proc_id = identity[1]
+                    proc_id = identity[0]
             except psutil.NoSuchProcess:
                 # Process died between the pid listing and oneshot.
                 self._forget(pid)
@@ -298,7 +317,6 @@ class ProcessSampler(Sampler):
             if reading.status == psutil.STATUS_ZOMBIE:
                 zombies += 1
 
-            family = _read_family(f"{proc_root}/{pid}/stat")
             io_read_delta, io_write_delta = self._io_deltas(
                 pid, _Seen(family, reading.io), ended
             )
@@ -396,32 +414,23 @@ class ProcessSampler(Sampler):
     ) -> _Reading:
         """Read one process's metrics inside a single ``oneshot()`` block.
 
-        The cmdline is only read on the first read of a PID, the name then and
-        with the FDs (see :meth:`_renamed`).  Per-attribute AccessDenied / zombie errors
-        degrade just that column to None; NoSuchProcess and a process-wide
-        AccessDenied propagate to the caller.
+        Per-attribute AccessDenied / zombie errors degrade just that column to
+        None; NoSuchProcess and a process-wide AccessDenied propagate to the
+        caller.
         """
-        name: Optional[str] = None
-        cmdline: list[str] = []
         with proc.oneshot():
             try:
                 status: Optional[str] = proc.status()  # stat is cached in oneshot
             except _DENIED_OR_ZOMBIE:
                 status = None
-            if first_read or read_fds:
-                name = proc.name()
-            if first_read:
-                try:
-                    cmdline = proc.cmdline()
-                except _DENIED_OR_ZOMBIE:
-                    cmdline = []
             cpu = proc.cpu_percent()  # on a first read: the next read's baseline
             if first_read:
                 cpu = _cpu_since_start(proc, boot_time)
-            try:
-                rss: Optional[int] = proc.memory_info().rss
-            except _DENIED_OR_ZOMBIE:
-                rss = None
+            rss: Optional[int] = None
+            code_size = 0
+            with suppress(*_DENIED_OR_ZOMBIE):
+                memory = proc.memory_info()
+                rss, code_size = memory.rss, memory.text
             try:
                 num_threads: Optional[int] = proc.num_threads()
             except _DENIED_OR_ZOMBIE:
@@ -433,7 +442,7 @@ class ProcessSampler(Sampler):
                 except (*_DENIED_OR_ZOMBIE, AttributeError):
                     num_fds = None
             io = self._read_io(pid, proc)
-        return _Reading(name, cmdline, cpu, rss, num_threads, num_fds, io, status)
+        return _Reading(cpu, rss, code_size, num_threads, num_fds, io, status)
 
     def _read_io(self, pid: int, proc: psutil.Process) -> Optional[Tuple[int, int]]:
         """Return cumulative ``(read_bytes, write_bytes)``, or None if unreadable.
@@ -461,48 +470,26 @@ class ProcessSampler(Sampler):
         self,
         pid: int,
         proc: psutil.Process,
-        reading: _Reading,
+        image: _Image,
         ts: float,
         ctx: RunContext,
     ) -> int:
-        """Resolve and cache the registry ``proc_id`` for a newly seen PID."""
-        hash12, sample = normalize_cmdline(
-            reading.cmdline,
-            replace_digits=ctx.config.sampling.cmdline_normalize,
-        )
-        proc_id = self._resolve_proc(reading.name, hash12, sample, ts)
-        self._identity[pid] = (reading.name, proc_id, hash12)
-        self._capture_fd_limits(proc_id, proc)
-        return proc_id
+        """Resolve and cache the ``proc_id`` of a PID that is new or ran ``exec``.
 
-    def _renamed(
-        self,
-        pid: int,
-        proc: psutil.Process,
-        reading: _Reading,
-        ts: float,
-        ctx: RunContext,
-    ) -> int:
-        """The ``proc_id`` of a PID whose name is no longer the one registered.
-
-        It runs another program only when the cmdline changed too: a process
-        may set its own name, and a kernel worker (no cmdline) shows its current
-        work in it.
+        *image* was read before the name and the command line: an ``exec`` in
+        between is then seen by the next scan.
         """
-        _, proc_id, hash12 = self._identity[pid]
+        name = proc.name()
         try:
             cmdline = proc.cmdline()
         except _DENIED_OR_ZOMBIE:
             cmdline = []
-        if cmdline:
-            new_hash, _ = normalize_cmdline(
-                cmdline, replace_digits=ctx.config.sampling.cmdline_normalize
-            )
-            if new_hash != hash12:
-                return self._register(
-                    pid, proc, reading._replace(cmdline=cmdline), ts, ctx
-                )
-        self._identity[pid] = (reading.name, proc_id, hash12)
+        hash12, sample = normalize_cmdline(
+            cmdline, replace_digits=ctx.config.sampling.cmdline_normalize
+        )
+        proc_id = self._resolve_proc(name, hash12, sample, ts)
+        self._identity[pid] = (proc_id, image)
+        self._capture_fd_limits(proc_id, proc)
         return proc_id
 
     def _capture_fd_limits(self, proc_id: int, proc: psutil.Process) -> None:
