@@ -55,18 +55,19 @@ def _scan(*dirs: Path) -> dict[str, tuple]:
 
 
 class TestUnreadableWatchDir:
-    def test_missing_dir_is_unknown_and_an_empty_dir_is_zero(self, tmp_path):
+    def test_missing_dir_is_unknown_and_an_empty_dir_is_not(self, tmp_path):
         data = tmp_path / "data"
         data.mkdir()
-        (data / "a.bin").write_bytes(b"x" * 1000)
+        (data / "a.bin").write_bytes(b"x" * 1_000_000)
         empty = tmp_path / "empty"
         empty.mkdir()
         not_mounted_yet = tmp_path / "not-mounted-yet"
 
         sizes = _scan(data, empty, not_mounted_yet)
 
-        assert sizes[str(data)] == (1000, 0)
-        assert sizes[str(empty)] == (0, 0)
+        empty_bytes, cut_short = sizes[str(empty)]
+        assert (empty_bytes is not None, cut_short) == (True, 0)
+        assert sizes[str(data)][0] - empty_bytes >= 1_000_000
         assert sizes[str(not_mounted_yet)] == (None, 0)
 
     def test_a_file_is_not_a_directory_size(self, tmp_path):

@@ -21,9 +21,11 @@ drive them at different intervals (``disk_interval`` for partition snapshots,
 * ``collect_dirs`` — slow path (1 h default).  Walks each ``WatchDir`` in
   ``config.sampling.watch_dirs`` with ``os.scandir`` and a monotonic time
   budget.  If the budget is exhausted before the walk completes, the
-  accumulated size is stored with ``is_estimate=1``.  Symbolic links are
-  never followed, and the walk stays on the filesystem the directory is on
-  (``du -x``, compared by ``st_dev``): ``/proc``, ``/sys``, other disks, and
+  accumulated size is stored with ``is_estimate=1``.  The size is the disk
+  space in use, as ``du`` counts it: the blocks of each file, not its length
+  (a sparse file is mostly holes), and a file with several names once.
+  Symbolic links are never followed, and the walk stays on the filesystem the
+  directory is on (``du -x``, compared by ``st_dev``): ``/proc``, ``/sys``, other disks, and
   whatever else has its own device number (a btrfs subvolume, a ZFS dataset, an
   NFS mount) below it are not counted.  ``PermissionError`` on an entry below
   the directory is silenced and traversal continues.  A directory that cannot
@@ -255,8 +257,12 @@ def _inode_usage(mountpoint: str) -> Tuple[Optional[int], Optional[int]]:
     return st.f_files, st.f_files - st.f_ffree
 
 
+# What ``st_blocks`` counts in, whatever the filesystem's block size (stat(2)).
+_STAT_BLOCK_BYTES = 512
+
+
 def _scan_dir(root: str, time_budget_sec: float) -> tuple[Optional[int], bool]:
-    """Recursively sum file sizes under *root* within a time budget.
+    """Sum the disk space used under *root* within a time budget, as ``du -x`` does.
 
     Returns ``(total_bytes, is_estimate)`` where ``is_estimate`` is ``True``
     when the walk was aborted before completion.  ``total_bytes`` is ``None``
@@ -267,10 +273,11 @@ def _scan_dir(root: str, time_budget_sec: float) -> tuple[Optional[int], bool]:
     """
     deadline = time.monotonic() + time_budget_sec
     try:
-        root_dev = os.stat(root).st_dev
+        root_stat = os.stat(root)
     except OSError:
         return None, False
-    total = 0
+    blocks = root_stat.st_blocks
+    linked: set[int] = set()  # inodes of the files with several names, seen once
     is_estimate = False
 
     stack: list[str] = [root]
@@ -290,18 +297,18 @@ def _scan_dir(root: str, time_budget_sec: float) -> tuple[Optional[int], bool]:
                         stat = entry.stat(follow_symlinks=False)
                     except OSError:  # incl. PermissionError
                         continue
-                    if stat.st_dev != root_dev:
+                    if stat.st_dev != root_stat.st_dev:
                         continue
-                    if entry.is_symlink():
-                        # Count the symlink itself but do not follow it.
-                        total += stat.st_size
-                    elif entry.is_dir(follow_symlinks=False):
+                    if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
-                    else:
-                        total += stat.st_size
+                    elif stat.st_nlink > 1:
+                        if stat.st_ino in linked:
+                            continue
+                        linked.add(stat.st_ino)
+                    blocks += stat.st_blocks
         except OSError:  # incl. PermissionError
             if current == root:
                 return None, False
             continue
 
-    return total, is_estimate
+    return blocks * _STAT_BLOCK_BYTES, is_estimate
