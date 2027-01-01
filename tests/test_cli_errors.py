@@ -191,8 +191,9 @@ class TestReadOnlyDirectory:
         with tarfile.open(out) as tar:
             assert any(n.endswith("/procdiag.db") for n in tar.getnames())
 
+    @pytest.mark.parametrize("through_link", [False, True])
     def test_a_wal_still_holding_data_is_not_read_around(
-        self, runner, tmp_path, good_db
+        self, runner, tmp_path, good_db, through_link
     ):
         live = tmp_path / "live"
         live.mkdir()
@@ -207,9 +208,13 @@ class TestReadOnlyDirectory:
         shutil.copy(db, site / "procdiag.db")
         shutil.copy(f"{db}-wal", site / "procdiag.db-wal")
         writer.close()
+        given = site / "procdiag.db"
+        if through_link:
+            given = tmp_path / "link.db"
+            given.symlink_to(site / "procdiag.db")
         site.chmod(0o555)
         try:
-            result = runner.invoke(cli, ["status", "--db", str(site / "procdiag.db")])
+            result = runner.invoke(cli, ["status", "--db", str(given)])
         finally:
             site.chmod(0o755)
         _assert_refused(result)
