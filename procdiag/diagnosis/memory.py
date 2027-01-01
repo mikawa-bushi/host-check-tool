@@ -145,7 +145,7 @@ class MemLeakRule(ProcessTrendRule, MeasuredRule):
     )
     why = (
         "リークは『右肩上がりが続く』こと自体が証拠。"
-        "R² > 0.9 は偶発的なスパイクでなく持続的増加であることを担保する"
+        "R² が min_r2 以上であることは、偶発的なスパイクでなく持続的増加であることを担保する"
     )
     manual_commands = [
         "watch -n 60 'ps -o rss=,vsz= -p <PID>'",

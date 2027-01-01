@@ -663,3 +663,23 @@ class TestRecordingShorterThanALine:
         diag = self._zombie_scans(tmp_path, 0.3)
 
         assert [f.rule_id for f in diag.findings] == ["ZOMBIE-01"]
+
+
+@pytest.mark.parametrize("rule_id", ["FD-LEAK-01", "THREAD-LEAK-01", "MEM-LEAK-01"])
+def test_a_leak_found_with_a_lower_min_r2_does_not_claim_the_default(tmp_path, rule_id):
+    """A leak that began halfway fits the line badly; the operator asked for it."""
+    from test_process_identity import _MiB, _recording
+
+    def processes(h):
+        grown = max(0.0, h - 8)
+        rss, count = (100 + 20 * grown) * _MiB, int(40 + 10 * grown)
+        return [(0, 77, rss, count, count)]
+
+    store, _ = _recording(tmp_path, 16, [("late", "/opt/late")], processes)
+    cfg = ProcdiagConfig(rules=RulesConfig(overrides={rule_id: {"min_r2": 0.5}}))
+
+    (finding,) = Engine(cfg).run(store, only=[rule_id]).findings
+    store.close()
+
+    assert 0.5 <= finding.evidence["r2"] < 0.9
+    assert "R²>0.9" not in finding.proposal

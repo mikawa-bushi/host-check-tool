@@ -31,7 +31,15 @@ from typing import (
     TypeVar,
 )
 
-from ..core import Confidence, Finding, Measurement, Observation, Window, covers
+from ..core import (
+    Confidence,
+    Finding,
+    Measurement,
+    Observation,
+    Severity,
+    Window,
+    covers,
+)
 from ..core.util import CMDLINE_SAMPLE_CHARS
 
 if TYPE_CHECKING:
@@ -325,6 +333,16 @@ class ProcInstance:
         steps = sorted(map(operator.sub, times[1:], times))
         return steps[len(steps) // 2] if steps else _DEFAULT_STEP_SEC
 
+    def below(self, limit: float) -> "ProcInstance":
+        """The instance with only its rows under *limit*."""
+        runs = []
+        for pid, (times, values) in self.runs:
+            under = [v < limit for v in values]
+            if any(under):
+                series = (list(compress(times, under)), list(compress(values, under)))
+                runs.append((pid, series))
+        return ProcInstance(self.proc_id, runs)
+
     def stopped_before(self, start: float, end: float) -> bool:
         """Whether a process of the program starting at *start* may continue it.
 
@@ -529,12 +547,15 @@ def worst_process_per_program(measured: Iterable[Measurement]) -> list[Finding]:
 
     A program is ``evidence["proc_id"]``: the processes of one program (a pool
     of workers) are judged one by one but reported as one finding, that of the
-    process with the largest measured value.  It counts the other processes
-    that fired and lists a few of their PIDs.  Rows rolled up before procdiag
-    kept processes apart have no PID and are not counted.
+    process with the largest measured value among the critical ones, or among all
+    when none is.  It counts the other processes that fired and lists a few of
+    their PIDs.  Rows rolled up before procdiag kept processes apart have no PID
+    and are not counted.
     """
     firing = [(m.observation.value, m.finding) for m in measured if m.finding]
-    firing.sort(key=lambda pair: pair[0], reverse=True)
+    firing.sort(
+        key=lambda pair: (pair[1].severity is Severity.CRITICAL, pair[0]), reverse=True
+    )
     by_program: dict[int, list[Finding]] = {}
     for _, finding in firing:
         by_program.setdefault(finding.evidence["proc_id"], []).append(finding)
@@ -593,7 +614,9 @@ class ProcessTrendRule:
             holes=window.holes,
             reboots=reboots(store),
         ):
-            fit = instance.fit(
+            fit = self._fit(
+                store,
+                instance,
                 min_points=_FIT_MIN_POINTS,
                 min_span_hours=self.min_observation_hours,
                 holes=window.holes,
@@ -621,6 +644,11 @@ class ProcessTrendRule:
                 )
             )
         return observations
+
+    def _fit(
+        self, store: "Storage", instance: ProcInstance, **how: Any
+    ) -> Optional[TrendFit]:
+        return instance.fit(**how)
 
     def report(self, measured: list[Measurement]) -> list[Finding]:
         return worst_process_per_program(measured)

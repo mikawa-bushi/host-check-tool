@@ -158,7 +158,9 @@ class TestServiceSampler:
 
         assert events == [
             ("late.service", "failed_at_start", 0),
+            ("late.service", "failed_cleared", 0),
             ("late.service", "failed", 0),
+            ("late.service", "still_failed", 0),
         ]
 
     def test_a_unit_that_comes_back_with_a_reset_counter_counts_from_zero(

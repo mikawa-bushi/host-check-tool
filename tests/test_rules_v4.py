@@ -418,7 +418,8 @@ class TestServiceSampler:
         (batch,) = sampler.collect(ctx)
         kinds = [(r[2], r[3], r[4]) for r in batch.rows]
         assert kinds == [("restart", 2, "exit-code"), ("failed", 0, "exit-code")]
-        assert sampler.collect(ctx) == []  # manual reset + still failed: no new event
+        (batch,) = sampler.collect(ctx)  # manual reset + still failed: no new failure
+        assert [(r[2], r[3]) for r in batch.rows] == [("still_failed", 0)]
 
     def test_unit_failures_asks_pid_1_about_the_units_and_reads_both_line_forms(
         self, monkeypatch

@@ -190,13 +190,13 @@ class TestSubjects:
         assert (row["verdict"], code) == ("not_evaluable", 1)
         assert row["before"]["why"] == "subject_not_observed"
 
-    def test_the_row_names_the_folder_and_not_only_its_mount(self, tmp_path):
+    def test_the_row_names_the_folder_and_not_its_mount(self, tmp_path):
         _code, (row,) = _compare(
             _recording(tmp_path / "a", _all(_ROOT, _OTHER_FOLDER, _GROWING)),
             _recording(tmp_path / "b", _all(_ROOT, _OTHER_FOLDER)),
             "DISK-GROWTH-01",
         )
-        assert row["subject"] == "/"
+        assert row["subject"] == _LOG
         assert _LOG in row["after"]["detail"]
 
     def test_the_same_filesystem_at_another_mount_point_counts(self, tmp_path):
@@ -348,3 +348,19 @@ class TestRawSamples:
     def test_the_hourly_purge_does_not_make_equal_recordings_differ(self, tmp_path):
         code, (row,) = self._run(tmp_path, before=(72, 48.9), after=(72, 48.1))
         assert (row["verdict"], code) == ("resolved", 0)
+
+
+def test_folders_of_one_mount_are_compared_one_by_one(tmp_path):
+    """The folder that grew is fixed, and another one of the same disk grows now."""
+    app, log = "/var/lib/app", _LOG
+    before = _recording(
+        tmp_path / "a", _all(_ROOT, _folder(app, daily=2 * _GB), _folder(log))
+    )
+    after = _recording(
+        tmp_path / "b", _all(_ROOT, _folder(app), _folder(log, daily=2 * _GB))
+    )
+
+    code, rows = _compare(before, after, "DISK-GROWTH-01")
+
+    assert code == 1
+    assert {r["subject"]: r["verdict"] for r in rows} == {app: "resolved", log: "new"}

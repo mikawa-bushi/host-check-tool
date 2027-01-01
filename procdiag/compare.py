@@ -585,7 +585,9 @@ def _measured_state(gap: Optional[Unknown], m: Optional[Measurement]) -> SideSta
             "期間内にこの対象の測定値がありません (停止中・記録が短い等)",
         )
     if m.finding is not None:
-        return Detected(m.finding.severity, 1, m.observation.value, m.finding)
+        # A count that reached its limit grows no more, which is no improvement.
+        value = None if m.finding.evidence.get("at_limit") else m.observation.value
+        return Detected(m.finding.severity, 1, value, m.finding)
     return Clear(m.observation.value, dict(m.observation.evidence))
 
 
@@ -709,20 +711,20 @@ def _observed_hours(side: Side, rule_id: str) -> float:
     return hours - unobserved_hours(_blind(side, rule_id), side.result.window)
 
 
-def _not_judged(side: Side, other: Side, rule_id: str, subject: str) -> list[str]:
-    """What *other*'s findings for *subject* are about and *side* did not judge."""
+def _about(finding: Finding) -> str:
+    """What *finding* is about: the folder, where its subject is only the mount."""
+    return finding.evidence.get("path") or finding.subject
+
+
+def _not_judged(side: Side, rule_id: str, subject: str) -> bool:
+    """Whether *side* leaves open what became of *subject*."""
     if side.result is None:
-        return []
+        return False
     judged = side.result.judged.get(rule_id)
     if judged is None:
         # The notes of such a rule do not say which subject they leave open.
-        return [subject] if rule_id in side.result.diagnosis.unjudged_parts else []
-    about = {
-        f.evidence.get("path", f.subject)
-        for f in _side_findings(other)
-        if f.rule_id == rule_id and f.subject == subject
-    }
-    return sorted(about - judged)
+        return rule_id in side.result.diagnosis.unjudged_parts
+    return subject not in judged
 
 
 _NOT_SAID = {
@@ -738,18 +740,23 @@ def _plain_state(
     if gap is not None:
         return gap
     hits = [
-        f for f in _side_findings(side) if f.rule_id == rule_id and f.subject == subject
+        f for f in _side_findings(side) if f.rule_id == rule_id and _about(f) == subject
     ]
     if hits:
         worst = max(hits, key=lambda f: _SEVERITY_RANK[f.severity])
         return Detected(worst.severity, len(hits), None, worst)
-    unjudged = _not_judged(side, other, rule_id, subject)
-    if unjudged:
+    if _not_judged(side, rule_id, subject):
+        if side.result.judged.get(rule_id) is None:
+            why = f"理由は「{side.name.label}の未評価」にあります"
+        else:
+            why = (
+                "外したディスク、読み取り専用のままのディスク、記録の対象から外した"
+                "フォルダ、読めない・走査が終わらないフォルダなど"
+            )
         return Unknown(
             Why.SUBJECT_NOT_OBSERVED,
-            f"{side.name.label}の期間では {'、'.join(unjudged)} を判定できていません"
-            " (外したディスク、記録の対象から外したフォルダ、読めない・走査が終わらない"
-            f"フォルダなど)。検出が無くても{_NOT_SAID[side.name]}",
+            f"{side.name.label}の期間では {subject} を判定できていません"
+            f" ({why})。検出が無くても{_NOT_SAID[side.name]}",
         )
     # A problem that comes a few times a day can miss a shorter period by
     # chance, so no finding there says nothing against the other period's;
@@ -883,7 +890,7 @@ def build_comparison(
         cls = get_rule(rule_id)
         rows.extend(_measured_rows(rule_id, cls, before, after, config))
     plain_keys = dict.fromkeys(
-        (f.rule_id, f.subject)
+        (f.rule_id, _about(f))
         for side in (before, after)
         for f in _side_findings(side)
         if f.rule_id not in measured
