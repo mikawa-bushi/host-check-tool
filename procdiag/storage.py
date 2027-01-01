@@ -1614,7 +1614,8 @@ class Storage:
 
         Non-root recording cannot read other users' ``io_counters``; the ratio
         tells the report how much the I/O rules can be trusted.  The first row
-        of a process has no delta even when its counters can be read.  That
+        of a process that was there before the recording has no delta even when
+        its counters can be read.  That
         matters only in a short range, where the processes are looked at one by
         one (in a long one it takes seconds).  ``None`` when nothing was measured:
         no process samples, or in a short range none with a second row.
