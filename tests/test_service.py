@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -414,3 +415,44 @@ def test_install_hint_for_a_system_unit_keeps_the_options(tmp_path, monkeypatch)
     assert _value(words, "--config") == str(work.resolve() / "config.py")
     assert _value(words, "--duration") == "1h"
     assert "--system" in words
+
+
+def _script(folder: Path, body: str) -> Path:
+    folder.mkdir()
+    path = folder / "procdiag"
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_the_unit_runs_the_procdiag_that_wrote_it(tmp_path):
+    """Another one may come first on PATH: an older version, left behind."""
+    root = Path(__file__).resolve().parent.parent
+    other = _script(tmp_path / "other", "#!/bin/sh\necho 0.1.0\n")
+    used = _script(
+        tmp_path / "venv",
+        f"#!{sys.executable}\nfrom procdiag.cli import main\nmain()\n",
+    )
+    env = {
+        "PATH": f"{other.parent}:/usr/bin:/bin",
+        "PYTHONPATH": str(root),
+        "HOME": str(tmp_path / "home"),
+    }
+
+    def run(*args):
+        done = subprocess.run(
+            ["venv/procdiag", "service", *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    assert exec_args(run("print"))[:2] == [str(used), "record"]
+    hint = next(ln for ln in run("install").splitlines() if "--system" in ln)
+    installed = tmp_path / "home/.config/systemd/user/procdiag-record.service"
+    assert exec_args(installed.read_text(encoding="utf-8"))[0] == str(used)
+    assert shlex.split(hint)[0] == str(used)
