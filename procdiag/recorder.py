@@ -669,6 +669,12 @@ class Recorder:
                 "記録 DB への書き込みで想定外の例外 (%s)", self._storage.path
             )
             return False
+        # Those the DB did not take are told again by the next sampler run.
+        self._unobserved_kept = {
+            capability: event_id
+            for capability, event_id in self._unobserved_kept.items()
+            if event_id is not None
+        }
         return True
 
     @contextmanager

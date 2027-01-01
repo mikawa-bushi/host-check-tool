@@ -931,8 +931,6 @@ class Storage:
                     self.conn.executemany(
                         sql, [(*row, row_id) for row_id, row in values.items()]
                     )
-                for sql, values in self._unsaved_events:
-                    self.conn.execute(sql, values)
                 if self._lost is not None:
                     self._insert_event("data_lost", self._lost.detail())
                 if reason in ("spike", "signal"):
@@ -942,9 +940,30 @@ class Storage:
             raise
         self._buffer.clear()
         self._registry_updates.clear()
-        self._unsaved_events.clear()
         self._lost = None
+        self._write_unsaved_events()
         return total
+
+    def _write_unsaved_events(self) -> None:
+        """Write the events kept by :meth:`_commit`, now that the samples are in.
+
+        Apart from the samples, and a table at a time: one that is damaged must not
+        hold back the rest.
+        """
+        for statement in {sql for sql, _ in self._unsaved_events}:
+            rows = [values for sql, values in self._unsaved_events if sql == statement]
+            try:
+                with self.conn:
+                    self.conn.executemany(statement, rows)
+            except sqlite3.Error as exc:
+                logger.error(
+                    "スパイク・出来事 %d 件を記録 DB に書き込めません: %s",
+                    len(rows),
+                    exc,
+                )
+                continue
+            for values in rows:
+                self._unsaved_events.remove((statement, values))
 
     def _drop_oldest_unsaved(self) -> None:
         """Drop the oldest buffered samples beyond ``_MAX_UNSAVED_ROWS``.
