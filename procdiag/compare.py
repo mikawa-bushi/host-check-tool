@@ -713,7 +713,7 @@ def _observed_hours(side: Side, rule_id: str) -> float:
 
 def _about(finding: Finding) -> str:
     """What *finding* is about: the folder, where its subject is only the mount."""
-    return finding.evidence.get("path", finding.subject)
+    return finding.evidence.get("path") or finding.subject
 
 
 def _not_judged(side: Side, rule_id: str, subject: str) -> bool:

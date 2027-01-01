@@ -542,9 +542,9 @@ def worst_process_per_program(measured: Iterable[Measurement]) -> list[Finding]:
     A program is ``evidence["proc_id"]``: the processes of one program (a pool
     of workers) are judged one by one but reported as one finding, that of the
     process with the largest measured value among the critical ones, or among all
-    when none is.  It counts the other processes
-    that fired and lists a few of their PIDs.  Rows rolled up before procdiag
-    kept processes apart have no PID and are not counted.
+    when none is.  It counts the other processes that fired and lists a few of
+    their PIDs.  Rows rolled up before procdiag kept processes apart have no PID
+    and are not counted.
     """
     firing = [(m.observation.value, m.finding) for m in measured if m.finding]
     firing.sort(
