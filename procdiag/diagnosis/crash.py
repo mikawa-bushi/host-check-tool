@@ -809,7 +809,13 @@ class UncleanShutdownRule(Rule):
         for prev, nxt in zip(sessions, sessions[1:]):
             if prev["stopped_ts"] is not None:
                 continue  # clean stop
-            if not window.start_ts <= nxt["started_ts"] <= window.end_ts:
+            # The first sample comes a moment after the session opens, so a window
+            # that begins with the session begins after its start.
+            started = nxt["started_ts"]
+            if started > window.end_ts or (
+                started < window.start_ts
+                and store.system_bounds(started, before=window.start_ts)
+            ):
                 continue
             event = {
                 "last_alive": prev["last_alive_ts"] or prev["started_ts"],
