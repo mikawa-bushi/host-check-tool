@@ -170,9 +170,8 @@ def _stdout_problem() -> Optional[str]:
     output is still in the buffer to be flushed again depends on its size.
     """
     try:
-        if sys.stdout is not None:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+        sys.stdout.write("\n")
+        sys.stdout.flush()
     except OSError as exc:
         return _reason(exc)
     return None
@@ -547,6 +546,13 @@ class _HelpGroup(click.Group):
 
 class _ProcdiagGroup(_HelpGroup):
     def main(self, *args: Any, **kwargs: Any) -> Any:
+        for name in ("stdout", "stderr"):
+            if getattr(sys, name) is None:  # closed: ``>&-``
+                # click before 8.1.4 writes to it all the same.
+                nowhere = open(
+                    os.devnull, "w", encoding="utf-8", errors="backslashreplace"
+                )
+                setattr(sys, name, nowhere)
         # Here and not in invoke: --help and --version write before it runs.
         try:
             return super().main(*args, **kwargs)
@@ -569,6 +575,9 @@ class _ProcdiagGroup(_HelpGroup):
     def make_context(self, *args: Any, **kwargs: Any) -> click.Context:
         try:
             return super().make_context(*args, **kwargs)
+        except BrokenPipeError:  # click ends ``--help | head`` with 1
+            _discard(sys.stdout)
+            sys.exit(_EXIT_CLOSED_PIPE)
         except click.UsageError as exc:
             exc.exit_code = _EXIT_USAGE
             raise
@@ -584,8 +593,7 @@ class _ProcdiagGroup(_HelpGroup):
             finally:
                 # Flush here so a reader that left is noticed now: the flush at
                 # interpreter exit prints "Exception ignored" and exits 120.
-                if sys.stdout is not None:
-                    sys.stdout.flush()
+                sys.stdout.flush()
         except BrokenPipeError:
             _discard(sys.stdout)
             sys.exit(_EXIT_CLOSED_PIPE)
@@ -1422,7 +1430,7 @@ def export(
     table = "sys_samples" if rollup == "raw" else "sys_rollup_1m"
     if out_path != "-":
         _require_output(out_path)
-    elif sys.stdout is None:
+    elif sys.__stdout__ is None:
         _fail(
             "標準出力が閉じられているため、書き出せません。"
             "--out で書き出すファイルを指定してください"
