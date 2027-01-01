@@ -62,6 +62,9 @@ class SystemSnapshot:
     psi: Optional[Dict[str, float]]
     # PSI keys: "cpu_some10", "mem_some10", "mem_full10", "io_some10", "io_full10"
     # None when the kernel does not support PSI
+    # The same keys: % of the time since the previous collect that was stalled.
+    # A key is missing until there are two readings of it at most 10 s apart.
+    psi_now: Optional[Dict[str, float]] = None
 
 
 class RunContext:

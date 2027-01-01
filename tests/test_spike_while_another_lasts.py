@@ -88,13 +88,13 @@ class _Pressure:
         averages = f"avg10={avg10:.2f} avg60=0.00 avg300=0.00 total={total}"
         path.write_text(f"some {averages}\nfull {averages}\n")
 
-    def tick(self, *, avg10: float, stalled: float) -> None:
-        self.now += 1.0
+    def tick(self, *, avg10: float, stalled: float, seconds: float = 1.0) -> None:
+        self.now += seconds
         self.total += int(stalled * 1e6)
         self._write(self.file, avg10, self.total)
 
-    def snapshot(self, *, avg10: float, stalled: float) -> SystemSnapshot:
-        self.tick(avg10=avg10, stalled=stalled)
+    def snapshot(self, **pressure: float) -> SystemSnapshot:
+        self.tick(**pressure)
         self.sampler.collect(self.ctx)
         assert self.sampler.last_snapshot is not None
         return self.sampler.last_snapshot
@@ -119,3 +119,12 @@ def test_the_spike_of_a_load_that_goes_on_and_off_is_kept(tmp_path, monkeypatch)
 
     assert _fired(trigger, pauses_then_runs[:2]) == []
     assert _fired(trigger, pauses_then_runs[2:]) == ["cpu"]
+
+
+def test_a_slow_sampling_interval_does_not_thin_out_a_new_load(tmp_path, monkeypatch):
+    host = _Pressure(tmp_path, monkeypatch)
+    trigger = SpikeTrigger(TriggerConfig(), psi_available=True)
+
+    half_a_minute_later = host.snapshot(avg10=32.0, stalled=5.0, seconds=30.0)
+
+    assert _fired(trigger, [half_a_minute_later]) == ["cpu"]
