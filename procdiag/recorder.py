@@ -110,6 +110,11 @@ def _read_boot_time() -> float:
         return 0.0
 
 
+def _read_suspended() -> float:
+    """Seconds this boot has spent suspended: the monotonic clock leaves them out."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
 class _AlreadyRecording(Exception):
     """Another recorder writes to the same DB."""
 
@@ -233,6 +238,7 @@ class Recorder:
         # Whether a retention of this run went by a clock known to be right.
         self._retention_by_clock = False
         self._boot_time: float = 0.0
+        self._suspended: float = 0.0
         # sessions row of this run (None when it could not be opened).
         self._session_id: Optional[int] = None
         self._flush_interval = 60.0
@@ -449,9 +455,17 @@ class Recorder:
                 logger.error(_LOSS_MESSAGES[self._file_loss], self._storage.path)
                 self._stop.set()
 
+    def _check_suspend(self) -> None:
+        """Record a gap event for a suspend: no job is late by its own clock."""
+        suspended = _read_suspended()
+        delay, self._suspended = suspended - self._suspended, suspended
+        if delay > 3.0 * self._config.sampling.system_interval:
+            self._record_event("gap", f"{delay:.1f}s スリープ")
+
     def _job_system(self) -> None:
         """Tier-1 job: sample system, check trigger, update selfmeter."""
         self._check_db_file()
+        self._check_suspend()
         self._take_dir_walk()
         self._take_event_reads()
         sampler = self._samplers.get("system")
@@ -847,6 +861,7 @@ class Recorder:
 
     def _run(self) -> int:
         self._start_mono = self._clock()
+        self._suspended = _read_suspended()
         # Due at the first flush: recordings shorter than the interval (a PC used
         # for an hour at a time) would otherwise never prune.
         self._last_retention_mono = float("-inf")

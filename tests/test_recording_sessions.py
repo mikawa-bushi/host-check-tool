@@ -79,12 +79,14 @@ class Host:
         config=None,
         setup=lambda ctx: None,
     ):
-        end = self.now + seconds
+        end, last = self.now + seconds, self.up + seconds + 60.0
 
         def sleep(s):
             self.sleep(s)
             if cut and self.now > end:
                 raise PowerCut
+            if self.up > last:
+                pytest.fail("the recording did not stop after its duration")
 
         def system(ctx):
             row = {**dict.fromkeys(TABLE_COLUMNS["sys_samples"], 0)}
