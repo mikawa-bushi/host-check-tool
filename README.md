@@ -282,6 +282,9 @@ procdiag service print --system --config /etc/procdiag/config.py | sudo tee /etc
 (フォルダは systemd が `StateDirectory=` で作る)。読むときは `procdiag status --db /var/lib/procdiag/procdiag.db` とする。
 user ユニットは `--config` を付ける運用を勧める。付けないとホームフォルダの `config.py` と `./procdiag.db` を使う。
 
+ユニットの CPU の上限は CPU 1 個の 25% (`CPUQuota=25%`) である。ふだんの平均は 1% を目安に自動で抑える。
+0.7.0 までのユニットの `CPUQuota=2%` は、プロセスの多いホストで 1 秒ごとの記録を止めるので、ユニットを作り直す。
+
 `procdiag record` が終了コード `4` (設定ファイルの誤り・オプションの誤り・DB として使えないファイル: ディレクトリ、
 壊れた DB、新しい版の DB、他のソフトの SQLite ファイル) で終わったときは、再起動しても直らないので、ユニットは再起動しない (`RestartPreventExitStatus=4`)。
 理由は `journalctl -u procdiag-record` に 1 行で残る。それ以外の失敗は 10 秒後に再起動する。

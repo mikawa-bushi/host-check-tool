@@ -122,6 +122,12 @@ systemd は `$HOME` (user ユニット) や `/` (system ユニット) から起�
 `--duration` は `60s` / `24h` / `90d` の形式だけ受け付け、誤りはユニットを書かずに終了コード 4 で終わる。
 `--config` も `--db` も無い system ユニットは、`StateDirectory=procdiag` を付けて `/var/lib/procdiag/procdiag.db` に記録する。
 
+ユニットの CPU の上限は、1 秒あたり CPU 1 個の 25% (`CPUQuota=25%`、`CPUQuotaPeriodSec=1s`) である。
+平均の負荷は記録側の自動減速が 1% を目安に抑えるので、上限は異常時にホストを守るためにある。
+プロセスの走査は CPU をまとめて使う (Core i7-14700 で、330 プロセスなら 1 回 15 ミリ秒、950 プロセスなら 55 ミリ秒、最初の 1 回は 140 ミリ秒ほど)。
+上限を下げて 1 回の走査が収まらなくなると、次の周期まで記録全体が止まり、1 秒ごとの記録が抜ける。
+0.7.0 までのユニット (`CPUQuota=2%`) は、`service install` か `service print` で作り直す。
+
 ユニットは `Restart=on-failure` だが、`record` が終了コード 4 (設定・オプションの誤り、DB として使えないファイル:
 ディレクトリ・壊れた DB・新しい版の DB・他のソフトの SQLite ファイル) で終わったときは `RestartPreventExitStatus=4` で再起動しない。
 再起動しても直らず、10 秒ごとに失敗を繰り返すだけだからである。

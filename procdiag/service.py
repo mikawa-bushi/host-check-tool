@@ -4,7 +4,7 @@ Maps netdiag's ``_unit_text`` / ``_exec_start`` / ``service install`` to the
 procdiag domain.  Key differences from netdiag's service module:
 
 - Unit name: ``procdiag-record.service``  (records in background via ``procdiag record``)
-- ``[Service]`` adds ``CPUQuota=2%`` and ``Nice=10`` to bound overhead (design §4.8)
+- ``[Service]`` adds ``CPUQuota=`` and ``Nice=10`` to bound overhead (design §4.8)
 - ``install`` writes a *user* unit and prints the enable commands without
   running ``systemctl`` — same deliberate non-execution as netdiag.
 - ``print --system`` emits the system-unit variant to stdout so operators can
@@ -44,6 +44,14 @@ PRECONDITION_EXIT_STATUS = 4
 # The generated unit's TimeoutStopSec: after it systemd kills the recorder,
 # which then leaves its session unclosed.
 TIMEOUT_STOP_SEC = 30
+
+# Share of one CPU the unit may use, counted over a second.  The recorder keeps
+# its average near 1% itself (BudgetConfig), but one process scan takes its CPU
+# time in one go: 15 to 140 ms for 330 to 950 processes on a Core i7-14700.  A
+# scan that uses up the quota stops the one-second samples until the next period:
+# 2% of systemd's default 100 ms was 2 ms.
+CPU_QUOTA = "25%"
+CPU_QUOTA_PERIOD = "1s"
 
 _PLAIN_WORD = re.compile(r"[A-Za-z0-9_@+=:,./-]+")
 _C_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r"}
@@ -143,7 +151,10 @@ RestartPreventExitStatus={PRECONDITION_EXIT_STATUS}
 KillSignal=SIGTERM
 TimeoutStopSec={TIMEOUT_STOP_SEC}
 Nice=10
-CPUQuota=2%
+# 平均の負荷は記録側が 1% を目安に抑える。これは異常時の上限。
+# 下げすぎると、プロセスの走査のたびに 1 秒ごとの記録が止まる
+CPUQuota={CPU_QUOTA}
+CPUQuotaPeriodSec={CPU_QUOTA_PERIOD}
 
 [Install]
 WantedBy={install_target}
