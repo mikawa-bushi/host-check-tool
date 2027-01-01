@@ -48,7 +48,7 @@ from .core.util import MiB, parse_duration, storable_text
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _Migration = Union[str, Callable[[sqlite3.Connection], None]]
 
@@ -73,6 +73,22 @@ def _add_column(
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
     return step
+
+
+def _last_seen_from_rollups(conn: sqlite3.Connection) -> None:
+    """Migration step that moves ``last_seen`` up to a program's newest rollup.
+
+    Before schema 9 it stayed at the start of the program's newest process, so
+    a server that had run for months would expire as one not seen since.
+    """
+    for table in ("proc_rollup_1m", "proc_pid_rollup_1m"):
+        newest = conn.execute(
+            f"SELECT MAX(ts_min), proc_id FROM {table} GROUP BY proc_id"
+        )
+        conn.executemany(
+            "UPDATE proc_registry SET last_seen = ?1 WHERE proc_id = ?2 AND last_seen < ?1",
+            [tuple(row) for row in newest],
+        )
 
 
 # The 1-minute process rollup from schema 5 on: one row per minute and process
@@ -121,6 +137,9 @@ _MIGRATIONS: Dict[int, List[_Migration]] = {
     6: [_add_column("disk_samples", "avail", "INTEGER")],
     7: [_add_column("disk_samples", "fs_uuid", "TEXT")],
     8: [_add_column("proc_counts", "oom_kills", "INTEGER")],
+    # No new shape.  The version rises because a row of the registries now
+    # expires by its last_seen, which an older procdiag would leave behind.
+    9: [_last_seen_from_rollups],
 }
 
 
@@ -156,6 +175,11 @@ _NOT_PROCDIAG_DB = (
 # ones are dropped, and the loss is recorded as a ``data_lost`` ops_event.
 _MAX_UNSAVED_ROWS = 50_000
 
+# How far ``proc_registry.last_seen`` may lag behind a program's newest sample.
+_LAST_SEEN_LAG_SEC = 3600.0
+# A registry row is kept this long at least, whatever the retention: a recorder
+# beside ``procdiag prune`` goes on using the ids of the programs it samples.
+_REGISTRY_MIN_AGE_SEC = 86400.0
 # Registry columns that change while their row's id is in use.  The next flush
 # writes them, so a sighting needs no transaction of its own.
 _SET_PROC_LAST_SEEN = "UPDATE proc_registry SET last_seen=? WHERE proc_id=?"
@@ -495,6 +519,7 @@ _LONG_LIVED_TABLES = (
     "thermal_samples",
     "service_events",
     "kernel_events",
+    "spike_events",
 )
 # Samplers that legitimately never write on some hosts (no thermal sensor, no
 # watch_dirs configured).
@@ -513,7 +538,6 @@ _ALL_TABLES = (
     *_NO_TS_TABLES,
     *RAW_TABLES,
     *_LONG_LIVED_TABLES,
-    "spike_events",
     "ops_events",
     *_ROLLUP_TABLES,
 )
@@ -708,9 +732,6 @@ class Storage:
         # In-memory write buffer: table_name -> list[tuple]
         self._buffer: Dict[str, List[tuple]] = defaultdict(list)
 
-        # Registry ids by identity, cached only once their row is committed.
-        self._proc_cache: Dict[Tuple[str, str], int] = {}
-        self._cg_cache: Dict[str, int] = {}
         # Registry updates for the next flush: statement -> {row id: values}.
         self._registry_updates: Dict[str, Dict[int, tuple]] = defaultdict(dict)
         self._lost: Optional[_Loss] = None
@@ -1025,6 +1046,17 @@ class Storage:
             (watermark, current_minute_floor),
         )
 
+        newest = self.conn.execute(
+            "SELECT MAX(ts), proc_id FROM proc_samples WHERE ts >= ? AND ts < ? "
+            "GROUP BY proc_id",
+            (watermark, current_minute_floor),
+        ).fetchall()
+        self.conn.executemany(
+            "UPDATE proc_registry SET last_seen = ?1 WHERE proc_id = ?2"
+            f" AND last_seen < ?1 - {_LAST_SEEN_LAG_SEC}",
+            [tuple(row) for row in newest],
+        )
+
         # --- cg_rollup_1m (SQL aggregation) ---
         # SQL SUM of an all-NULL group is NULL, not 0.
         self.conn.execute(
@@ -1068,10 +1100,26 @@ class Storage:
         raw_deleted = self._delete_before(RAW_TABLES, raw_cutoff)
         rollup_deleted = 0
         if rollup_cutoff is not None:
+            self._forget_unseen(min(raw_cutoff, rollup_cutoff))
             rollup_deleted = self._delete_before(
                 _ROLLUP_TABLES + _LONG_LIVED_TABLES, rollup_cutoff
             )
         return {"raw_deleted": raw_deleted, "rollup_deleted": rollup_deleted}
+
+    def _forget_unseen(self, cutoff: float) -> None:
+        """Delete the programs and units with no row left after the cutoff.
+
+        Programs of the newest scan stay even when their ``last_seen`` is old:
+        after a long suspend the recorder has not had a minute to move it up.
+        """
+        cutoff = min(cutoff, time.time() - _REGISTRY_MIN_AGE_SEC) - _LAST_SEEN_LAG_SEC
+        self.conn.execute(
+            "DELETE FROM proc_registry WHERE last_seen < ? AND proc_id NOT IN"
+            " (SELECT proc_id FROM proc_samples"
+            "  WHERE ts = (SELECT MAX(ts) FROM proc_samples))",
+            (cutoff,),
+        )
+        self.conn.execute("DELETE FROM cgroup_registry WHERE last_seen < ?", (cutoff,))
 
     def _delete_before(self, tables: Iterable[str], cutoff: float) -> int:
         """Delete rows older than *cutoff* from *tables*; return the row count."""
@@ -1723,43 +1771,46 @@ class Storage:
 
         A new identity's row is committed before its id is returned, so a
         failed flush can never roll it back and hand the id to another
-        program.  For a known identity (cached, no SQL) the next flush writes
-        ``last_seen``.  ``name`` and ``cmdline_sample`` are stored as
-        :func:`storable_text`.
+        program.  So is the ``last_seen`` of one that has not been seen lately,
+        so that a ``procdiag prune`` beside the recorder leaves its row; that of
+        another is written by the next flush.  The id is looked up every time,
+        because such a prune may have deleted the row before.  ``name`` and
+        ``cmdline_sample`` are stored as :func:`storable_text`.
         """
         name = storable_text(name)
-        cmdline_sample = storable_text(cmdline_sample)
-        key = (name, cmdline_hash)
-        proc_id = self._proc_cache.get(key)
-        if proc_id is not None:
-            self._registry_updates[_SET_PROC_LAST_SEEN][proc_id] = (ts,)
-            return proc_id
-
+        known = self.conn.execute(
+            "SELECT proc_id FROM proc_registry"
+            " WHERE name=? AND cmdline_hash=? AND last_seen >= ?",
+            (name, cmdline_hash, ts - _LAST_SEEN_LAG_SEC),
+        ).fetchone()
+        if known is not None:
+            self._registry_updates[_SET_PROC_LAST_SEEN][known[0]] = (ts,)
+            return known[0]
         with self.conn:
             self.conn.execute(
                 "INSERT INTO proc_registry (name, cmdline_hash, cmdline_sample, "
                 "first_seen, last_seen) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(name, cmdline_hash) DO UPDATE SET last_seen=excluded.last_seen",
-                (name, cmdline_hash, cmdline_sample, ts, ts),
+                (name, cmdline_hash, storable_text(cmdline_sample), ts, ts),
             )
-            proc_id = self.conn.execute(
+            return self.conn.execute(
                 "SELECT proc_id FROM proc_registry WHERE name=? AND cmdline_hash=?",
                 (name, cmdline_hash),
-            ).fetchone()["proc_id"]
-        self._proc_cache[key] = proc_id
-        return proc_id
+            ).fetchone()[0]
 
     def cg_id_for(self, unit_path: str, ts: float) -> int:
         """Upsert a cgroup unit into ``cgroup_registry`` and return ``cg_id``.
 
-        Committed and cached like :meth:`proc_id_for`.
+        Looked up and committed like :meth:`proc_id_for`.
         """
         unit_path = storable_text(unit_path)
-        cg_id = self._cg_cache.get(unit_path)
-        if cg_id is not None:
-            self._registry_updates[_SET_CG_LAST_SEEN][cg_id] = (ts,)
-            return cg_id
-
+        known = self.conn.execute(
+            "SELECT cg_id FROM cgroup_registry WHERE unit_path=? AND last_seen >= ?",
+            (unit_path, ts - _LAST_SEEN_LAG_SEC),
+        ).fetchone()
+        if known is not None:
+            self._registry_updates[_SET_CG_LAST_SEEN][known[0]] = (ts,)
+            return known[0]
         with self.conn:
             self.conn.execute(
                 "INSERT INTO cgroup_registry (unit_path, first_seen, last_seen) "
@@ -1767,11 +1818,9 @@ class Storage:
                 "ON CONFLICT(unit_path) DO UPDATE SET last_seen=excluded.last_seen",
                 (unit_path, ts, ts),
             )
-            cg_id = self.conn.execute(
+            return self.conn.execute(
                 "SELECT cg_id FROM cgroup_registry WHERE unit_path=?", (unit_path,)
-            ).fetchone()["cg_id"]
-        self._cg_cache[unit_path] = cg_id
-        return cg_id
+            ).fetchone()[0]
 
     # ------------------------------------------------------------------
     # Registry reverse lookups (id -> human label)
