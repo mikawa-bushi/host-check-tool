@@ -28,12 +28,13 @@ import os
 import shutil
 import sqlite3
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import suppress
 from pathlib import Path
 from typing import (
     Any,
     Callable,
+    Deque,
     Dict,
     Iterable,
     List,
@@ -179,6 +180,8 @@ _NOT_PROCDIAG_DB = (
 # read-only file): about 14 MiB, or half an hour of a 200-process host.  Older
 # ones are dropped, and the loss is recorded as a ``data_lost`` ops_event.
 _MAX_UNSAVED_ROWS = 50_000
+# Spikes and events kept in the meantime: about 8 hours of the most spikes there are.
+_MAX_UNSAVED_EVENTS = 1_000
 
 # How far ``proc_registry.last_seen`` may lag behind a program's newest sample.
 _LAST_SEEN_LAG_SEC = 3600.0
@@ -745,6 +748,10 @@ class Storage:
         # Registry updates for the next flush: statement -> {row id: values}.
         self._registry_updates: Dict[str, Dict[int, tuple]] = defaultdict(dict)
         self._lost: Optional[_Loss] = None
+        # Rows _commit could not write: (statement, values).
+        self._unsaved_events: Deque[Tuple[str, tuple]] = deque(
+            maxlen=_MAX_UNSAVED_EVENTS
+        )
         self._last_event_before_session = 0
 
         # Query result cache, enabled only for read-only sessions so multiple
@@ -899,7 +906,7 @@ class Storage:
         ``_MAX_UNSAVED_ROWS`` samples; the oldest beyond that are dropped, and
         the next successful flush records how many as a ``data_lost`` event.
         """
-        if not self._buffer and not self._registry_updates:
+        if not (self._buffer or self._registry_updates or self._unsaved_events):
             if reason in ("spike", "signal"):
                 self.record_event(reason, "バッファ空でフラッシュ")
             return 0
@@ -934,7 +941,29 @@ class Storage:
         self._buffer.clear()
         self._registry_updates.clear()
         self._lost = None
+        self._write_unsaved_events()
         return total
+
+    def _write_unsaved_events(self) -> None:
+        """Write the events kept by :meth:`_commit`, now that the samples are in.
+
+        Apart from the samples, and a table at a time: one that is damaged must not
+        hold back the rest.
+        """
+        for statement in {sql for sql, _ in self._unsaved_events}:
+            rows = [values for sql, values in self._unsaved_events if sql == statement]
+            try:
+                with self.conn:
+                    self.conn.executemany(statement, rows)
+            except sqlite3.Error as exc:
+                logger.error(
+                    "スパイク・出来事 %d 件を記録 DB に書き込めません: %s",
+                    len(rows),
+                    exc,
+                )
+                continue
+            for values in rows:
+                self._unsaved_events.remove((statement, values))
 
     def _drop_oldest_unsaved(self) -> None:
         """Drop the oldest buffered samples beyond ``_MAX_UNSAVED_ROWS``.
@@ -1444,9 +1473,21 @@ class Storage:
         }
 
     def record_event(self, kind: str, detail: str = "") -> None:
-        """Insert one row into ``ops_events`` immediately (no buffering)."""
-        with self.conn:
-            self._insert_event(kind, detail)
+        """Insert one row into ``ops_events`` immediately (see :meth:`_commit`)."""
+        self._commit(_INSERT_EVENT, _event_row(kind, detail))
+
+    def _commit(self, sql: str, values: tuple) -> None:
+        """Write one row now.
+
+        When the DB cannot be written the error is raised, and the row goes in
+        with the next flush that succeeds, like the samples.
+        """
+        try:
+            with self.conn:
+                self.conn.execute(sql, values)
+        except sqlite3.Error:
+            self._unsaved_events.append((sql, values))
+            raise
 
     def record_spike(
         self,
@@ -1456,19 +1497,18 @@ class Storage:
         top_processes: str,
         top_cgroups: str,
     ) -> None:
-        """Commit one ``spike_events`` row immediately.
+        """Commit one ``spike_events`` row immediately (see :meth:`_commit`).
 
         The JSON payload columns are encoded by :mod:`procdiag.spikes`; the row
         is self-contained (it carries the culprit snapshot inline), so a single
         atomic insert is all the durability a spike needs.
         """
-        with self.conn:
-            self.conn.execute(
-                "INSERT INTO spike_events "
-                "(ts, trigger_type, psi_snapshot, top_processes, top_cgroups) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (time.time(), trigger_type, psi_snapshot, top_processes, top_cgroups),
-            )
+        self._commit(
+            "INSERT INTO spike_events "
+            "(ts, trigger_type, psi_snapshot, top_processes, top_cgroups) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (time.time(), trigger_type, psi_snapshot, top_processes, top_cgroups),
+        )
 
     def set_meta(self, key: str, value: str) -> None:
         """Upsert a key-value pair in the ``meta`` table (caller commits)."""
@@ -2219,21 +2259,22 @@ class Storage:
     # ------------------------------------------------------------------
 
     def _insert_event(self, kind: str, detail: str) -> int:
-        """Insert an ops_event inside the caller's transaction (no commit); its id.
-
-        The detail may name a host path or process (stored as
-        :func:`storable_text`).
-        """
-        cur = self.conn.execute(
-            "INSERT INTO ops_events (ts, kind, detail) VALUES (?, ?, ?)",
-            (time.time(), kind, storable_text(detail)),
-        )
+        """Insert an ops_event inside the caller's transaction (no commit); its id."""
+        cur = self.conn.execute(_INSERT_EVENT, _event_row(kind, detail))
         return int(cur.lastrowid)
 
 
 # ---------------------------------------------------------------------------
 # Module-level pure helpers
 # ---------------------------------------------------------------------------
+
+
+_INSERT_EVENT = "INSERT INTO ops_events (ts, kind, detail) VALUES (?, ?, ?)"
+
+
+def _event_row(kind: str, detail: str) -> Tuple[float, str, str]:
+    """An ``ops_events`` row of now; *detail* may name a host path or process."""
+    return time.time(), kind, storable_text(detail)
 
 
 def _window_filter(
