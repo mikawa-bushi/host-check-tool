@@ -28,7 +28,7 @@ def collect_status(store: Storage) -> Dict[str, Any]:
     except OSError:
         pass
     self_cpu_avg, self_cpu_max = store.self_cpu_stats()
-    bounds = store.system_bounds()
+    bounds = store.recorded_bounds()
 
     span = start = end = "—"
     if bounds is not None:

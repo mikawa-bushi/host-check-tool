@@ -188,7 +188,7 @@ def _check_recording(item: _Item, config: ProcdiagConfig) -> List[SnapshotItem]:
             )
         ]
     with Storage(db, read_only=True) as store:
-        bounds = store.system_bounds()
+        bounds = store.recorded_bounds()
         fresh = max(_RECORDING_FRESH_SEC, late_seconds(store))
     if bounds is None:
         return [item(INFO, f"DB はありますがサンプルがありません ({db})")]

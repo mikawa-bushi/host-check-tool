@@ -1926,6 +1926,19 @@ class Storage:
             for table in ("sys_samples", "sys_rollup_1m")
         )
 
+    def recorded_bounds(self) -> Optional[Tuple[float, float]]:
+        """First and last moment recorded, or ``None`` without system rows.
+
+        :meth:`system_bounds`, except that the start is the first sample when the
+        oldest rollup is of that sample's minute: the rollup is stamped with the
+        start of the minute, up to 60 s before anything was recorded.
+        """
+        bounds = self.system_bounds()
+        samples = self.time_bounds("sys_samples", before=_clock_horizon())
+        if bounds is None or samples is None or bounds[0] < _minute(samples[0]):
+            return bounds
+        return samples[0], bounds[1]
+
     def events_end(self, until: float) -> float:
         """Where a window ending at *until* stops reading event rows.
 
