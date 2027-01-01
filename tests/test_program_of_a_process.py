@@ -41,6 +41,15 @@ for line in sys.stdin:
     ctypes.memmove(start, title, min(len(title), end - start - 1))
     print("ok", flush=True)
 """
+_SPIN = """
+import time
+print("ready", flush=True)
+while time.process_time() < 0.5:
+    pass
+print("done", flush=True)
+time.sleep(60)
+"""
+_IDLE = 'print("ready", flush=True); input()'
 _JOBS = ("send_mail", "resize_image", "sync_orders", "build_report", "export_csv")
 
 
@@ -71,6 +80,7 @@ class _Recording:
         self.store = Storage(self.db)
         self.now = time.time()
         self.pids: list[int] = []
+        self.proc = Path("/proc")
         self.hides_addresses = False
         self._proc_root = tmp_path / "proc"
         self._sampler = ProcessSampler(self.store.proc_id_for)
@@ -89,7 +99,7 @@ class _Recording:
     def _proc(self) -> Path:
         """``/proc``, or what a user who may not trace the processes reads there."""
         if not self.hides_addresses:
-            return Path("/proc")
+            return self.proc
         for pid in self.pids:
             head, _, rest = Path(f"/proc/{pid}/stat").read_text().rpartition(")")
             fields = rest.split()
@@ -190,3 +200,29 @@ def test_exec_of_the_same_interpreter_is_seen_for_an_own_process(recording):
     before, after = recording.samples()
     assert before != after
     assert after.endswith(" app")
+
+
+def test_a_pid_used_again_between_two_scans_is_another_process(
+    recording, monkeypatch, tmp_path
+):
+    """Two real processes take turns behind one PID of a /proc made of links."""
+    recording.proc = tmp_path / "links"
+    recording.proc.mkdir()
+    (recording.proc / "stat").symlink_to("/proc/stat")
+    monkeypatch.setattr(psutil, "PROCFS_PATH", str(recording.proc))
+    with _running(sys.executable, "-c", _SPIN, "batch") as first:
+        # The second one starts later, as the next owner of a PID does.
+        assert first.stdout.readline() == "done\n"
+        with _running(sys.executable, "-c", _IDLE, "server") as second:
+            recording.pids = [first.pid]
+            slot = recording.proc / str(first.pid)
+            slot.symlink_to(f"/proc/{first.pid}")
+            recording.scan(2)
+            slot.unlink()
+            slot.symlink_to(f"/proc/{second.pid}")
+            recording.scan(3)
+
+    assert all(cpu is None or cpu >= 0 for cpu in recording.samples("cpu_pct"))
+    programs = [cmdline.rsplit(" ", 1)[1] for cmdline in recording.samples()]
+    assert programs == ["batch"] * 2 + ["server"] * (len(programs) - 2)
+    assert len(programs) >= 4
