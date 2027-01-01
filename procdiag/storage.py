@@ -46,7 +46,7 @@ from .core.util import MiB, parse_duration, storable_text
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 _Migration = Union[str, Callable[[sqlite3.Connection], None]]
 
@@ -98,6 +98,7 @@ _PROC_PID_ROLLUP_1M = """(
   cpu_avg REAL, cpu_max REAL,
   rss_avg INTEGER, rss_max INTEGER,
   fds_max INTEGER, threads_max INTEGER,
+  rss_file_avg INTEGER,
   PRIMARY KEY (ts_min, proc_id, pid)
 )"""
 
@@ -138,6 +139,10 @@ _MIGRATIONS: Dict[int, List[_Migration]] = {
     # No new shape.  The version rises because a row of the registries now
     # expires by its last_seen, which an older procdiag would leave behind.
     9: [_last_seen_from_rollups],
+    10: [
+        _add_column("proc_samples", "rss_file", "INTEGER"),
+        _add_column("proc_pid_rollup_1m", "rss_file_avg", "INTEGER"),
+    ],
 }
 
 
@@ -252,11 +257,14 @@ CREATE TABLE IF NOT EXISTS cg_samples (
 );
 
 -- Tier2b: プロセスサンプル(10秒)
+-- rss_file は rss のうち、読み込んだファイルのページ (/proc/<pid>/status の RssFile)。
+-- メモリが足りなければカーネルが捨てられる分。読めないときは NULL
 CREATE TABLE IF NOT EXISTS proc_samples (
   ts REAL, proc_id INTEGER, pid INTEGER,
   cpu_pct REAL, rss INTEGER, pss INTEGER,
   num_threads INTEGER, num_fds INTEGER,
   io_read_delta INTEGER, io_write_delta INTEGER,
+  rss_file INTEGER,
   PRIMARY KEY (ts, proc_id, pid)
 );
 
@@ -391,6 +399,7 @@ TABLE_COLUMNS: Dict[str, List[str]] = {
         "num_fds",
         "io_read_delta",
         "io_write_delta",
+        "rss_file",
     ],
     "disk_samples": [
         "ts",
@@ -453,6 +462,7 @@ TABLE_COLUMNS: Dict[str, List[str]] = {
         "rss_max",
         "fds_max",
         "threads_max",
+        "rss_file_avg",
     ],
     "cg_rollup_1m": [
         "ts_min",
@@ -977,11 +987,11 @@ class Storage:
         self.conn.execute(
             "INSERT OR REPLACE INTO proc_pid_rollup_1m "
             "(ts_min, proc_id, pid, cpu_avg, cpu_max, rss_avg, rss_max, "
-            " fds_max, threads_max) "
+            " fds_max, threads_max, rss_file_avg) "
             "SELECT CAST(ts / 60 AS INTEGER) * 60.0 AS ts_min, proc_id, pid, "
             "       AVG(cpu_pct), MAX(cpu_pct), "
             "       CAST(AVG(rss) AS INTEGER), MAX(rss), "
-            "       MAX(num_fds), MAX(num_threads) "
+            "       MAX(num_fds), MAX(num_threads), CAST(AVG(rss_file) AS INTEGER) "
             "FROM proc_samples "
             "WHERE ts >= ? AND ts < ? "
             "GROUP BY ts_min, proc_id, pid",
@@ -1435,16 +1445,23 @@ class Storage:
         ``proc_rollup_1m`` reads as the 1-minute process rollup with a ``pid``
         column: its own rows, rolled up per program before schema 5 (``pid``
         NULL), and the per-process rows of ``proc_pid_rollup_1m``.  A DB from
-        before schema 5 opened read-only has only the former.
+        before schema 5 opened read-only has only the former, and one from
+        before schema 10 has no ``rss_file_avg``.
         """
         if table != "proc_rollup_1m":
             return [f"SELECT * FROM {table}"]
-        columns = TABLE_COLUMNS["proc_pid_rollup_1m"]
-        legacy = ", ".join("NULL AS pid" if c == "pid" else c for c in columns)
-        selects = [f"SELECT {legacy} FROM proc_rollup_1m"]
-        if self.has_table("proc_pid_rollup_1m"):
-            selects.append(f"SELECT {', '.join(columns)} FROM proc_pid_rollup_1m")
-        return selects
+        return [
+            f"SELECT {', '.join(self._columns_or_null(name))} FROM {name}"
+            for name in self._tables(table)
+        ]
+
+    def _columns_or_null(self, table: str) -> List[str]:
+        """The columns of ``proc_pid_rollup_1m``, NULL where *table* lacks one."""
+        present = _table_columns(self.conn, table)
+        return [
+            column if column in present else f"NULL AS {column}"
+            for column in TABLE_COLUMNS["proc_pid_rollup_1m"]
+        ]
 
     def _source(self, table: str) -> str:
         """*table* for a FROM clause (see :meth:`_selects`)."""
@@ -1552,9 +1569,13 @@ class Storage:
     ) -> Dict[Tuple[int, Optional[int]], Dict[str, tuple]]:
         """The 1-minute rollup of each process, as columns in time order.
 
-        ``{(proc_id, pid): {"ts_min": ..., "rss_avg": ..., "fds_max": ...,
+        ``{(proc_id, pid): {"ts_min": ..., "rss_held_avg": ..., "fds_max": ...,
         "threads_max": ...}}``.  The pid is None for the rows rolled up per
-        program before schema 5.  Cached like :meth:`rows`, so that the leak
+        program before schema 5.  ``rss_held_avg`` is the RSS without the pages
+        of mapped files.  A process for which those were never recorded (before
+        schema 10, on an old kernel) has its whole RSS there; one for which they
+        were recorded from some minute on has None before it, because the two
+        do not make one series.  Cached like :meth:`rows`, so that the leak
         rules sort the rows of a long recording by process once between them.
         """
         cache_key = (since, until)
@@ -1562,17 +1583,17 @@ class Storage:
             cached = self._proc_columns_cache.get(cache_key)
             if cached is not None:
                 return cached
-        columns = ("ts_min", "rss_avg", "fds_max", "threads_max")
-        listed = ", ".join(columns)
+        columns = ("ts_min", "rss_avg", "rss_held_avg", "fds_max", "threads_max")
         window, params = _window_filter("ts_min", since, until)
         # Plain tuples: a sqlite3.Row per row would cost as much as the query.
         cursor = self.conn.cursor()
         cursor.row_factory = None
         by_process: Dict[Tuple[int, Optional[int]], List[tuple]] = defaultdict(list)
         for table in self._tables("proc_rollup_1m"):
-            pid = "NULL" if table == "proc_rollup_1m" else "pid"
+            source = f"(SELECT {', '.join(self._columns_or_null(table))} FROM {table})"
             for row in cursor.execute(
-                f"SELECT proc_id, {pid}, {listed} FROM {table} WHERE 1=1{window}"
+                "SELECT proc_id, pid, ts_min, rss_avg, rss_avg - rss_file_avg,"
+                f" fds_max, threads_max FROM {source} WHERE 1=1{window}"
                 " ORDER BY ts_min",
                 params,
             ):
@@ -1581,6 +1602,10 @@ class Storage:
             process: dict(zip(columns, tuple(zip(*rows))[2:]))
             for process, rows in by_process.items()
         }
+        for process_columns in result.values():
+            whole = process_columns.pop("rss_avg")
+            if all(held is None for held in process_columns["rss_held_avg"]):
+                process_columns["rss_held_avg"] = whole
         if self._proc_columns_cache is not None:
             self._proc_columns_cache[cache_key] = result
         return result

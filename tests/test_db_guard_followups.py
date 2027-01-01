@@ -202,7 +202,7 @@ class TestReaderHoldingTheWal:
             store.buffer(
                 "proc_samples",
                 [
-                    (now + i, 1, 1000, 1.0, 5e7, None, 4, 20, None, None)
+                    (now + i, 1, 1000, 1.0, 5e7, None, 4, 20, None, None, None)
                     for i in range(3000)
                 ],
             )

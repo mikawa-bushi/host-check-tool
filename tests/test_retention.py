@@ -64,6 +64,7 @@ def _insert_proc_samples(
                 50,  # num_fds
                 None,  # io_read_delta
                 None,  # io_write_delta
+                None,  # rss_file
             )
         )
     store.buffer("proc_samples", rows)
