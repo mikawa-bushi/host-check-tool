@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, Iterator, Optional
 
 from . import service, spikes
 from .config import ProcdiagConfig
+from .core import util
 from .core.result import Capability
 from .core.sampler import Note, RunContext, SampleBatch, Sampler
 from .core.util import MiB
@@ -229,6 +230,8 @@ class Recorder:
         # Internal state ----------------------------------------------------
         self._start_mono: float = 0.0
         self._last_retention_mono: float = 0.0
+        # Whether a retention of this run went by a clock known to be right.
+        self._retention_by_clock = False
         self._boot_time: float = 0.0
         # sessions row of this run (None when it could not be opened).
         self._session_id: Optional[int] = None
@@ -719,8 +722,14 @@ class Recorder:
                     self._storage.touch_session(self._session_id)
 
         now_mono = self._clock()
-        if now_mono - self._last_retention_mono >= self._retention_interval:
+        # The first run is before NTP has answered: one more follows once it has,
+        # or a PC used for less than an hour a day would never prune by the clock.
+        synchronized = util.clock_synchronized()
+        if now_mono - self._last_retention_mono >= self._retention_interval or (
+            synchronized and not self._retention_by_clock
+        ):
             self._last_retention_mono = now_mono
+            self._retention_by_clock = synchronized
             with self._upkeep("保持期間を過ぎた記録の削除"):
                 self._storage.retention(
                     self._config.retention.raw,

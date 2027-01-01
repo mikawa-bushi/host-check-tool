@@ -6,9 +6,9 @@ import pytest
 from click.testing import CliRunner
 from test_recording_sessions import HOUR, Host
 
-import procdiag.storage as storage_mod
 from procdiag.cli import cli
 from procdiag.config import ProcdiagConfig, RetentionConfig
+from procdiag.core import util
 from procdiag.storage import TABLE_COLUMNS, Storage
 
 DAY = 24 * HOUR
@@ -96,7 +96,7 @@ def test_a_host_switched_off_for_long_is_pruned_once_ntp_answers(db, monkeypatch
 
 def test_a_host_without_ntp_keeps_as_much_as_was_recorded(db, monkeypatch):
     host = Host(monkeypatch)
-    monkeypatch.setattr(storage_mod, "clock_synchronized", lambda: False)
+    monkeypatch.setattr(util, "clock_synchronized", lambda: False)
     end = host.now
     _seed(db, end)
     for _ in range(4):
@@ -145,3 +145,31 @@ def test_prune_by_a_clock_known_to_be_right_deletes_what_expired(db, monkeypatch
     host.sleep(600.0)
     assert "確かめられない" not in _prune(db)
     assert _left(db, end) == dict.fromkeys(HISTORY, 0)
+
+
+class _Libc:
+    """A libc whose ``adjtimex`` fills in what the kernel would."""
+
+    def __init__(self, state, maxerror):
+        self.state, self.maxerror = state, maxerror
+
+    def adjtimex(self, timex):
+        timex[3] = self.maxerror
+        return self.state
+
+
+@pytest.mark.parametrize(
+    "libc, known",
+    [
+        (_Libc(0, 136_934), True),  # a PC with NTP
+        (_Libc(5, 16_000_000), False),  # after boot, before NTP answers
+        (_Libc(-1, 0), False),  # the call is refused
+        (object(), False),  # no such call
+    ],
+)
+def test_the_clock_is_known_to_be_right_by_the_kernels_largest_error(
+    monkeypatch, libc, known
+):
+    monkeypatch.undo()  # the fixture that stands in for the function
+    monkeypatch.setattr(util.ctypes, "CDLL", lambda _: libc)
+    assert util.clock_synchronized() is known

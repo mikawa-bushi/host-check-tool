@@ -6,7 +6,7 @@ import pytest
 from shellrun import Stubs
 
 from procdiag import recorder as recorder_mod
-from procdiag import storage as storage_mod
+from procdiag.core import util
 from procdiag.storage import Storage
 
 
@@ -40,4 +40,4 @@ def _a_tick_waits_for_its_read(monkeypatch):
 @pytest.fixture(autouse=True)
 def _the_clock_is_synchronized(monkeypatch):
     """Retention goes by the wall clock, whatever the host of the tests has."""
-    monkeypatch.setattr(storage_mod, "clock_synchronized", lambda: True, raising=False)
+    monkeypatch.setattr(util, "clock_synchronized", lambda: True)

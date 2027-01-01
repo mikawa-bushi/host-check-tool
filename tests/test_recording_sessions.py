@@ -9,6 +9,7 @@ import pytest
 import procdiag.recorder as recorder_mod
 import procdiag.storage as storage_mod
 from procdiag.config import ProcdiagConfig, RetentionConfig
+from procdiag.core import util
 from procdiag.core.result import Capability
 from procdiag.core.sampler import RunContext, SampleBatch
 from procdiag.diagnosis.engine import Engine
@@ -44,9 +45,7 @@ class Host:
         monkeypatch.setattr(
             psutil, "boot_time", lambda: float(int(self.now + self.off - self.up))
         )
-        monkeypatch.setattr(
-            storage_mod, "clock_synchronized", lambda: self.ntp_set, raising=False
-        )
+        monkeypatch.setattr(util, "clock_synchronized", lambda: self.ntp_set)
 
     @property
     def ntp_set(self):
