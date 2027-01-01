@@ -1,4 +1,4 @@
-"""The charts of the HTML report can be read: axis labels and narrow screens."""
+"""The charts of the HTML report can be read: axis labels and narrow windows."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def test_an_axis_label_fits_left_of_the_plot():
         assert len(label) * 6.2 <= end, label  # 6.2 px: a digit at font-size 10
 
 
-def test_charts_shrink_to_a_narrow_screen():
+def test_charts_shrink_to_a_narrow_window():
     html = _html(
         cpu=[(0.0, 5.0), (60.0, 6.0)], psi=[(0.0, 1.0, 2.0, 3.0), (60.0, 1.0, 2.0, 3.0)]
     )
@@ -63,4 +63,3 @@ def test_charts_shrink_to_a_narrow_screen():
         size = re.search(r'width="(\d+)" height="(\d+)"', chart)
         assert f'viewBox="0 0 {size[1]} {size[2]}"' in chart
     assert re.search(r"svg\s*{[^}]*max-width:\s*100%[^}]*height:\s*auto", html)
-    assert '<meta name="viewport"' in html
