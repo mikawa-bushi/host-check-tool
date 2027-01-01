@@ -560,11 +560,6 @@ class TestPrune:
 
 
 class TestServicePrint:
-    def test_contains_cpu_quota(self, runner):
-        result = runner.invoke(cli, ["service", "print"])
-        assert result.exit_code == 0
-        assert "CPUQuota=2%" in result.output
-
     def test_contains_exec_start(self, runner):
         result = runner.invoke(cli, ["service", "print"])
         assert result.exit_code == 0
@@ -626,7 +621,7 @@ class TestServiceInstall:
         )
         assert unit_path.exists(), f"ユニットファイルが存在しません: {unit_path}"
         content = unit_path.read_text()
-        assert "CPUQuota=2%" in content
+        assert "ExecStart=" in content
 
     def test_systemctl_not_called(self, runner, tmp_path, monkeypatch):
         """install must NOT execute systemctl."""

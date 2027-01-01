@@ -122,6 +122,25 @@ def _value(args: list[str], option: str) -> str:
     return args[args.index(option) + 1]
 
 
+# CPU time of one process scan with 947 processes on a Core i7-14700 (the first
+# scan of a recording, the dearest).  A scan runs in one go in the recording loop.
+SCAN_CPU_SECONDS = 0.14
+
+
+@pytest.mark.parametrize("options", [[], ["--system"]])
+def test_the_cpu_limit_does_not_stop_the_recorder_during_a_scan(options):
+    """A scan that uses up the quota stops the one-second samples with it."""
+    unit = _print(*options)
+    (quota,) = _field(unit, "CPUQuota")
+    (period,) = _field(unit, "CPUQuotaPeriodSec")
+    share = float(quota.removesuffix("%")) / 100
+    seconds = float(period.removesuffix("s"))
+
+    assert share * seconds >= SCAN_CPU_SECONDS
+    assert seconds <= 1.0, "systemd takes no longer period"
+    assert share <= 0.5, "a runaway recorder must leave the host most of a core"
+
+
 def test_a_path_that_is_not_utf8_is_written_as_escapes(tmp_path):
     # systemd ignores a line that is not UTF-8 ("String is not UTF-8 clean").
     folder = os.fsdecode(os.fsencode(tmp_path) + b"/d\x91")
