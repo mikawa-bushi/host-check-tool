@@ -497,13 +497,15 @@ class TestInit:
 
 
 class TestClosedPipe:
-    def test_export_into_a_closed_pipe_is_silent(self, tmp_path, good_db):
+    @pytest.mark.parametrize("args", [["export", "--db", "{db}"], ["--help"]])
+    def test_output_into_a_closed_pipe_is_silent(self, tmp_path, good_db, args):
         read_end, write_end = os.pipe()
         os.close(read_end)
         env = {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE")}
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "procdiag.cli", "export", "--db", str(good_db)],
+                [sys.executable, "-m", "procdiag.cli"]
+                + [a.format(db=good_db) for a in args],
                 stdout=write_end,
                 stderr=subprocess.PIPE,
                 cwd=tmp_path,
