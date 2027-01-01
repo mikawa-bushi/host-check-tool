@@ -17,6 +17,7 @@ Two test areas:
 from __future__ import annotations
 
 import os
+import subprocess
 from collections import namedtuple
 
 import pytest
@@ -207,17 +208,20 @@ class TestFilesystemUuid:
 
 
 class TestCollectDirs:
-    def test_size_aggregation_correct(self, tmp_path):
-        """Total bytes from collect_dirs must match manually summed stat sizes."""
-        # Build a small tree: root + sub-dir with 3 files.
+    def test_size_is_what_du_says(self, tmp_path):
         sub = tmp_path / "sub"
         sub.mkdir()
-        sizes = [100, 200, 50]
-        for i, sz in enumerate(sizes):
+        for i, sz in enumerate([100, 200, 50]):
             (sub / f"file{i}.dat").write_bytes(b"x" * sz)
-        (tmp_path / "top.dat").write_bytes(b"y" * 77)
+        (tmp_path / "top.dat").write_bytes(b"y" * 300_000)
+        os.link(tmp_path / "top.dat", sub / "same-file.dat")
+        with open(tmp_path / "sparse.dat", "wb") as f:
+            f.truncate(1 << 30)
 
-        expected_total = sum(sizes) + 77
+        du = subprocess.run(
+            ["du", "-skx", str(tmp_path)], capture_output=True, text=True, check=True
+        )
+        expected_total = int(du.stdout.split()[0]) * 1024
 
         wd = WatchDir(path=str(tmp_path), time_budget_sec=30.0)
         ctx = _make_ctx([wd])
@@ -235,7 +239,24 @@ class TestCollectDirs:
         assert size_bytes == expected_total
         assert is_estimate == 0
 
-    def test_empty_directory_returns_zero(self, tmp_path):
+    def test_a_sparse_file_counts_only_what_it_occupies(self, tmp_path):
+        with open(tmp_path / "disk.img", "wb") as f:
+            f.write(b"x" * 100_000)
+            f.truncate(1 << 30)
+
+        size, _ = _scan_dir(str(tmp_path), 30.0)
+
+        assert 100_000 <= size < 1 << 20
+
+    def test_a_file_with_two_names_counts_once(self, tmp_path):
+        (tmp_path / "a").write_bytes(b"x" * 1_000_000)
+        os.link(tmp_path / "a", tmp_path / "b")
+
+        size, _ = _scan_dir(str(tmp_path), 30.0)
+
+        assert 1_000_000 <= size < 1_500_000
+
+    def test_an_empty_directory_is_read_not_unknown(self, tmp_path):
         empty_dir = tmp_path / "empty"
         empty_dir.mkdir()
 
@@ -245,7 +266,8 @@ class TestCollectDirs:
         batch = sampler.collect_dirs(ctx)[0]
 
         ts, path, size_bytes, is_estimate = batch.rows[0]
-        assert size_bytes == 0
+        # ext4 gives a directory a block of its own, tmpfs none.
+        assert 0 <= size_bytes <= 65536
         assert is_estimate == 0
 
     def test_time_budget_zero_triggers_estimate(self, tmp_path):
@@ -349,7 +371,7 @@ class TestCollectDirs:
         """Symbolic links to directories must not be followed."""
         real_dir = tmp_path / "real"
         real_dir.mkdir()
-        (real_dir / "big.dat").write_bytes(b"x" * 4096)
+        (real_dir / "big.dat").write_bytes(b"x" * 1_000_000)
 
         link_dir = tmp_path / "link_to_real"
         link_dir.symlink_to(real_dir)
@@ -360,9 +382,6 @@ class TestCollectDirs:
         batch = sampler.collect_dirs(ctx)[0]
 
         ts, path, size_bytes, is_estimate = batch.rows[0]
-        # The symlink itself should be counted (small inode size), but the
-        # 4096-byte file inside real/ must NOT be double-counted via the link.
-        # Therefore size_bytes should be less than 4096 * 2.
         assert (
-            size_bytes < 4096 * 2
+            size_bytes < 1_500_000
         ), f"シンボリックリンクが辿られている疑い: size_bytes={size_bytes}"
