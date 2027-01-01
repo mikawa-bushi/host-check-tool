@@ -585,7 +585,9 @@ def _measured_state(gap: Optional[Unknown], m: Optional[Measurement]) -> SideSta
             "期間内にこの対象の測定値がありません (停止中・記録が短い等)",
         )
     if m.finding is not None:
-        return Detected(m.finding.severity, 1, m.observation.value, m.finding)
+        # A count that reached its limit grows no more, which is no improvement.
+        value = None if m.finding.evidence.get("at_limit") else m.observation.value
+        return Detected(m.finding.severity, 1, value, m.finding)
     return Clear(m.observation.value, dict(m.observation.evidence))
 
 

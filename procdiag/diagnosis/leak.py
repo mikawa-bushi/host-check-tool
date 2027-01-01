@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import socket
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from ..core import (
     Confidence,
@@ -38,6 +38,8 @@ from ..core import (
 )
 from .trend import (
     ProcessTrendRule,
+    ProcInstance,
+    TrendFit,
     confidence_from_fit,
     days_until,
     fit_linear,
@@ -56,6 +58,13 @@ if TYPE_CHECKING:
 _FD_SOFT_LIMIT_DEFAULT: int = 1024
 _FD_HARD_LIMIT_DEFAULT: int = 4096
 
+# A process is at its soft limit from this share of it on: one that closes a file
+# now and then to go on is as stuck.  More than the limit means that it raised the
+# limit after it was read.  A process that may open only a few files set that limit
+# itself, as a sandbox, when it had opened all it needs.
+_FD_LIMIT_SHARE: float = 0.99
+_FD_SANDBOX_LIMIT: int = 64
+
 # System-wide thread limit.  It is not recorded, so it is only read when the
 # check runs on the host that made the recording.
 _THREADS_MAX_PATH = Path("/proc/sys/kernel/threads-max")
@@ -64,6 +73,14 @@ _THREADS_MAX_PATH = Path("/proc/sys/kernel/threads-max")
 # ---------------------------------------------------------------------------
 # FD-LEAK-01
 # ---------------------------------------------------------------------------
+
+
+def _at_fd_limit(fds: float, soft: Optional[int]) -> bool:
+    return (
+        soft is not None
+        and soft > _FD_SANDBOX_LIMIT
+        and soft * _FD_LIMIT_SHARE <= fds <= soft
+    )
 
 
 @register
@@ -76,6 +93,11 @@ class FdLeakRule(ProcessTrendRule, MeasuredRule):
     process hits the default soft (1024) and hard (4096) FD limits as a
     rough guide; users are encouraged to verify the actual limit with
     ``cat /proc/<pid>/limits``.
+
+    A process last seen at its recorded soft limit is CRITICAL whatever the line:
+    it can open nothing more, and its count stays flat from then on.  For the same
+    reason the rows at the limit say nothing about the growth and are left out of
+    the line, so that the leak still shows once the program was restarted.
     """
 
     rule_id = "FD-LEAK-01"
@@ -101,25 +123,36 @@ class FdLeakRule(ProcessTrendRule, MeasuredRule):
 
     _column = "fds_max"
 
+    def _fit(
+        self, store: "Storage", instance: ProcInstance, **how: Any
+    ) -> Optional[TrendFit]:
+        soft, _ = store.proc_fd_limits(instance.proc_id) or (None, None)
+        peak = max(max(values) for _, (_, values) in instance.runs)
+        if _at_fd_limit(peak, soft):
+            growing = instance.below(soft * _FD_LIMIT_SHARE).fit(**how)
+            if growing is not None:
+                return growing
+        return instance.fit(**how)
+
     def judge(
         self, store: "Storage", window: Window, obs: Observation
     ) -> Optional[Finding]:
         fit = observed_fit(obs)
         slope_fd_h = obs.value
-        if fit.r2 < self.min_r2 or slope_fd_h < self.slope_warning_fd_h:
+        current_fds = obs.evidence["last_value"]
+        limits = store.proc_fd_limits(obs.evidence["proc_id"])
+        at_limit = limits is not None and _at_fd_limit(current_fds, limits[0])
+        if not at_limit and (
+            fit.r2 < self.min_r2 or slope_fd_h < self.slope_warning_fd_h
+        ):
             return None
 
-        proc_id = obs.evidence["proc_id"]
         process_name = obs.subject
-        confidence = confidence_from_fit(
-            fit, min_observation_hours=self.min_observation_hours
-        )
-
-        current_fds = obs.evidence["last_value"]
-        limits = store.proc_fd_limits(proc_id)
         soft, hard = limits or (_FD_SOFT_LIMIT_DEFAULT, _FD_HARD_LIMIT_DEFAULT)
         days_to_soft_limit = days_until(current_fds, soft, slope_fd_h)
-        days_to_hard_limit = days_until(current_fds, hard, slope_fd_h)
+        days_to_hard_limit = (
+            None if at_limit else days_until(current_fds, hard, slope_fd_h)
+        )
 
         evidence = {
             **proc_details(obs),
@@ -133,22 +166,36 @@ class FdLeakRule(ProcessTrendRule, MeasuredRule):
             "fd_soft_limit": soft,
             "fd_hard_limit": hard,
             "fd_limit_source": "measured" if limits else "default",
+            "at_limit": at_limit,
         }
 
-        summary = (
-            f"{proc_label(process_name, obs.evidence['script'], obs.evidence['pid'])}:"
-            f" FD数 +{slope_fd_h:.1f}/h で単調増加"
-            f" (R²={fit.r2:.2f}, {fit.span_hours:.1f}h観測)"
-        )
+        label = proc_label(process_name, obs.evidence["script"], obs.evidence["pid"])
+        if at_limit:
+            summary = (
+                f"{label}: FD数 {current_fds:.0f} が上限 {soft} に達し、"
+                "ファイルや接続を新しく開けません"
+            )
+        else:
+            summary = (
+                f"{label}: FD数 +{slope_fd_h:.1f}/h で単調増加"
+                f" (R²={fit.r2:.2f}, {fit.span_hours:.1f}h観測)"
+            )
 
         return Finding(
             rule_id=self.rule_id,
-            severity=Severity.WARNING,
+            severity=Severity.CRITICAL if at_limit else Severity.WARNING,
             subject=process_name,
             summary=summary,
             evidence=evidence,
             detected_at=(window.start_ts, window.end_ts),
-            confidence=confidence,
+            # The count and the limit are read, not estimated.
+            confidence=(
+                Confidence.HIGH
+                if at_limit
+                else confidence_from_fit(
+                    fit, min_observation_hours=self.min_observation_hours
+                )
+            ),
         )
 
 

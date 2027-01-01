@@ -352,16 +352,20 @@ class TestFdLimitReached:
         (f,) = data["findings"]
         assert (code, f["subject"], f["severity"]) == (1, "gateway", "critical")
         assert "上限" in f["summary"] and "1024" in f["summary"]
-        assert "増加中" not in f["proposal"]
+        assert "増加中" not in f["proposal"] and "日後に到達" not in f["proposal"]
 
-    def test_compare_does_not_call_it_resolved(self, tmp_path):
-        before = self._db(tmp_path / "a", (77, 0, 9, self._leak), hours=9)
-        after = self._db(tmp_path / "b", (77, 0, 9, lambda h: 1024), hours=9)
+    @pytest.mark.parametrize(
+        ("hours", "verdict"), [(9, "worse"), (12, "unchanged")], ids=["before", "after"]
+    )
+    def test_compare_does_not_call_it_resolved(self, tmp_path, hours, verdict):
+        """The first period ends before, or after, the leak reaches the limit."""
+        before = self._db(tmp_path / "a", (77, 0, hours, self._leak), hours=hours)
+        after = self._db(tmp_path / "b", (77, 0, 12, lambda h: 1024), hours=12)
 
         code, data = _json("compare", before, after, "--only", "FD-LEAK-01")
 
         (row,) = data["rows"]
-        assert (code, row["verdict"]) == (1, "worse")
+        assert (code, row["verdict"]) == (1, verdict)
 
     def test_a_restarted_program_that_leaks_again_is_reported(self, tmp_path):
         db = self._db(

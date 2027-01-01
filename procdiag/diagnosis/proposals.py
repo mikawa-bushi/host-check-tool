@@ -417,7 +417,9 @@ def _fd_leak(ev: Evidence) -> str:
             "(root で記録すると実値を取得できます)。"
         )
     to_soft = ev["days_to_soft_limit"]
-    if to_soft is not None:
+    if ev["at_limit"]:
+        limits += "最後の記録で、FD 数は soft 上限に達していました。"
+    elif to_soft is not None:
         limits += (
             f"現在の増加率では約{to_soft:.1f}日後に soft 上限({soft})に到達する"
             "見込みです。"
@@ -429,17 +431,31 @@ def _fd_leak(ev: Evidence) -> str:
     to_hard = ev["days_to_hard_limit"]
     if to_hard is not None:
         limits += f" hard 上限({hard})には約{to_hard:.1f}日後に到達する見込みです。"
-    return "\n".join(
-        [
-            "[検出] "
-            + _leaking_process(ev)
-            + "でファイルディスクリプタ(FD)リーク疑い — FD数が "
+    if ev["at_limit"]:
+        detected = (
+            f"のファイルディスクリプタ(FD) が上限に達しています — FD数 "
+            f"{ev['current_fds']:.0f} / 上限 {soft}"
+        )
+        grounds = (
+            "[根拠] proc_rollup_1m の fds_max の最後の値と、記録した soft 上限の比較。"
+            "上限に達すると FD 数はそれ以上増えず、傾きには現れなくなります。"
+        )
+    else:
+        detected = (
+            "でファイルディスクリプタ(FD)リーク疑い — FD数が "
             f"{ev['slope_fd_per_h']:.1f} FD/時 の速度で増加中 (観測時間 {span}時間、"
-            f"R²={r2})" + _leak_spread(ev),
+            f"R²={r2})" + _leak_spread(ev)
+        )
+        grounds = (
             "[根拠] proc_rollup_1m の fds_max に対する線形回帰: "
             f"slope={ev['slope_fd_per_h']:.2f} FD/h、R²={r2}、"
             f"サンプル数={_inert(ev['n'])}、観測期間={span}時間。"
-            "R²>0.9 かつ継続的な増加傾向。",
+            "R²>0.9 かつ継続的な増加傾向。"
+        )
+    return "\n".join(
+        [
+            "[検出] " + _leaking_process(ev) + detected,
+            grounds,
             "[暫定対処] "
             + _find_leaking_process(ev)
             + f"`cat /proc/{pid}/limits` で FD 上限、`ls /proc/{pid}/fd | wc -l` で"
