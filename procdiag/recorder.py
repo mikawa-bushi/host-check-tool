@@ -229,7 +229,6 @@ class Recorder:
         # Internal state ----------------------------------------------------
         self._start_mono: float = 0.0
         self._last_retention_mono: float = 0.0
-        self._last_gap_mono: float = float("-inf")
         self._boot_time: float = 0.0
         # sessions row of this run (None when it could not be opened).
         self._session_id: Optional[int] = None
@@ -787,19 +786,7 @@ class Recorder:
             return f"proc_{proc_id}"
 
     def _on_gap(self, delay: float, job_name: str) -> None:
-        """Record a gap event when a job fires more than 3× its interval late.
-
-        On a suspend/resume every registered job fires on_gap in the *same*
-        scheduler iteration (microseconds apart on the monotonic clock).  Record
-        the gap only once rather than once per job, otherwise the same real-time
-        gap is counted N times and ObservationQuality.gap_seconds is inflated by
-        the job count.  A 0.5 s window collapses same-iteration reports while
-        preserving genuinely separate gaps (≥ the 1 s T1 interval apart).
-        """
-        mono = time.monotonic()
-        if mono - self._last_gap_mono < 0.5:
-            return
-        self._last_gap_mono = mono
+        """Record a gap event when a job fires more than 3× its interval late."""
         # The leading "<delay>s" token is parsed back by
         # engine._parse_gap_delay_seconds to compute ObservationQuality.gap_seconds.
         detail = f"{delay:.1f}s ジョブ{job_name}"
@@ -982,7 +969,12 @@ class Recorder:
 
             # Every second at most, so a long system_interval does not stretch
             # the duration.
-            sched.add("_duration_check", min(sc.system_interval, 1.0), _check_duration)
+            sched.add(
+                "_duration_check",
+                min(sc.system_interval, 1.0),
+                _check_duration,
+                reports_gap=False,
+            )
         return sched
 
     def _shut_down(self) -> bool:

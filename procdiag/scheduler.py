@@ -44,6 +44,7 @@ class _Job:
     interval: float | Callable[[], float]
     fn: Callable[[], None]
     next_t: float = field(default=0.0)
+    reports_gap: bool = True
 
     def current_interval(self) -> float:
         """Evaluate the interval, which may be a callable (e.g. for T2b throttle)."""
@@ -81,6 +82,8 @@ class TierScheduler:
         name: str,
         interval: float | Callable[[], float],
         fn: Callable[[], None],
+        *,
+        reports_gap: bool = True,
     ) -> None:
         """Register a periodic job.
 
@@ -88,8 +91,11 @@ class TierScheduler:
         callable that returns ``float``.  The callable form is evaluated
         before each scheduling decision so T2b can react to the selfmeter
         factor in real time.
+
+        A job that records nothing passes ``reports_gap=False``: nothing is
+        missing when it runs late.
         """
-        job = _Job(name=name, interval=interval, fn=fn)
+        job = _Job(name=name, interval=interval, fn=fn, reports_gap=reports_gap)
         # Schedule the first fire immediately (next_t = now so it fires on the
         # first loop iteration).
         job.next_t = self._clock()
@@ -103,17 +109,20 @@ class TierScheduler:
         """
         while not stop.is_set():
             now = self._clock()
+            gap_told = False
 
             for job in self._jobs:
                 if now < job.next_t:
                     continue
 
                 # Check for gap: if we are more than 3× the interval late,
-                # record the gap and re-anchor next_t to now.
+                # record the gap and re-anchor next_t to now.  After a freeze or a
+                # suspend every job is late by it: the first one tells.
                 interval = job.current_interval()
                 delay = now - job.next_t
                 if delay > 3.0 * interval:
-                    if self._on_gap is not None:
+                    if self._on_gap and job.reports_gap and not gap_told:
+                        gap_told = True
                         try:
                             self._on_gap(delay, job.name)
                         except Exception:

@@ -139,7 +139,8 @@ def test_a_db_deleted_just_before_the_stop_is_reported(db, caplog):
     assert str(db) in caplog.text
 
 
-def test_a_slow_tick_is_not_a_gap_when_no_sample_was_missed(db):
+@pytest.mark.parametrize("duration", [None, 3600.0], ids=["endless", "with_duration"])
+def test_a_slow_tick_is_not_a_gap_when_no_sample_was_missed(db, duration):
     now = [0.0]
 
     class Slow(_System):
@@ -152,6 +153,7 @@ def test_a_slow_tick_is_not_a_gap_when_no_sample_was_missed(db):
     recorder = Recorder(
         ProcdiagConfig(sampling=SamplingConfig(system_interval=10.0)),
         db_path=db,
+        duration=duration,
         samplers={"system": Slow(lambda: None)},
         clock=lambda: now[0],
         sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
