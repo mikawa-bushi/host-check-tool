@@ -456,3 +456,45 @@ def test_the_unit_runs_the_procdiag_that_wrote_it(tmp_path):
     installed = tmp_path / "home/.config/systemd/user/procdiag-record.service"
     assert exec_args(installed.read_text(encoding="utf-8"))[0] == str(used)
     assert shlex.split(hint)[0] == str(used)
+
+
+def test_the_readme_steps_for_a_user_unit_make_one_that_records(tmp_path):
+    """A folder made with sudo belongs to root, and a user unit cannot record there."""
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    steps = readme.split("## systemd 運用")[1].split("```bash\n")[1].split("```")[0]
+    commands = [ln for ln in steps.splitlines() if ln.startswith("procdiag ")]
+    script = _script(
+        tmp_path / "bin",
+        f"#!{sys.executable}\nfrom procdiag.cli import main\nmain()\n",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        "PATH": f"{script.parent}:/usr/bin:/bin",
+        "PYTHONPATH": str(root),
+        "HOME": str(home),
+    }
+
+    done = subprocess.run(
+        ["sh", "-ec", "\n".join(commands)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    unit = home / ".config/systemd/user/procdiag-record.service"
+    args = exec_args(unit.read_text(encoding="utf-8"))
+    done = subprocess.run(
+        [*args, "--duration", "1s"],
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert (home / "procdiag" / "data" / "procdiag.db").is_file()
