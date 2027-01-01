@@ -120,14 +120,26 @@ def test_prune_everything_keeps_the_programs_being_recorded(db):
     now = time.time()
     with Storage(db) as store:
         _run(store, "ended", now - 5 * DAY, now - 5 * DAY + 600)
-        running = store.proc_id_for("running", "hash-running", "running", now - 5 * DAY)
-        _sample(store, running, now - 5)
-        store.flush()
+        _run(store, "running", now - 5 * DAY, now - 5 * DAY + 600)
+        _run(store, "running", now - 180, now)
 
         store.retention(raw="0s", rollup="0s")
         store.retention(raw="0s", rollup="0s")
 
         assert _names(store) >= {"running"}
+
+
+def test_the_programs_of_the_newest_scan_stay_after_a_long_suspend(db):
+    """The retention may run before the first minute after it is rolled up."""
+    now = time.time()
+    with Storage(db) as store:
+        proc_id = _run(store, "editor", now - 100 * DAY, now - 100 * DAY + 600)
+        _sample(store, proc_id, now)
+        store.flush()
+
+        store.retention(raw="48h", rollup="90d")
+
+        assert store.proc_name(proc_id) == "editor"
 
 
 def test_a_program_that_comes_back_after_another_process_pruned_gets_a_name(db):
