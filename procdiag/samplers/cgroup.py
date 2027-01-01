@@ -11,13 +11,13 @@ Design choices:
   ``ctx.cgroup_root``.  If the file is absent (v1 or no cgroup), the sampler
   records a Japanese demotion note and returns an empty list from every
   ``collect`` call.
-* Unit enumeration (``.service`` / ``.scope`` entries under ``system.slice/*/``
-  and ``user.slice`` directly) is cached for five minutes to avoid redundant
-  directory scans between ticks.
+* The units (``.service`` / ``.scope`` under ``system.slice`` and the slices
+  nested in it, and ``user.slice`` as a whole) are listed anew at every tick, so
+  a container that one tick sees alive is recorded and one that ended is not.
 * CPU and I/O columns are recorded as *deltas* relative to the previous
-  observation (clamped at 0 across unit restarts, see ``CounterDelta``).  The
-  first collect after start (or after a new unit appears) skips those columns
-  (``None``) because there is no baseline to diff against.
+  observation.  The first collect after start skips those columns (``None``)
+  because there is no baseline to diff against.  A unit that starts later, or
+  starts again (its directory has another inode), counts from 0.
 * ``io.stat`` lists the disk and every LVM / dm-crypt / md device on it, each
   with the same I/O.  Each device is differenced on its own and the deltas are
   summed, leaving out a stacked device only when the device below it is in the
@@ -33,6 +33,7 @@ injected at construction time.  In production, the recorder binds
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -44,8 +45,36 @@ from ..core.util import CounterDelta
 from ..storage import make_row
 from .blockdev import counted_devices
 
-# How long to cache the unit enumeration result (seconds).
-_ENUM_CACHE_TTL = 300.0
+# The cumulative counters kept per unit between ticks.
+_COUNTERS = ("cpu", "io_r", "io_w")
+
+
+def _list_units(root: Path) -> dict[str, int]:
+    """The paths below *root* of the units to record, each with its inode.
+
+    Slices are searched, because systemd puts the instances of a template into
+    one of their own (``system-postgresql.slice/postgresql@16-main.service``).
+    What lies below a unit is not: its usage is already in the unit's.
+    Raises OSError when a slice that is there cannot be listed.
+    """
+    units: dict[str, int] = {}
+    slices = ["system.slice"]
+    while slices:
+        parent = slices.pop()
+        try:
+            with os.scandir(root / parent) as entries:
+                found = sorted((entry.name, entry.inode()) for entry in entries)
+        except FileNotFoundError:
+            continue
+        for name, inode in found:
+            if name.endswith(".slice"):
+                slices.append(f"{parent}/{name}")
+            elif name.endswith((".service", ".scope")):
+                units[f"{parent}/{name}"] = inode
+    # user.slice itself, not what is in it.
+    if (root / "user.slice").is_dir():
+        units["user.slice"] = 0  # never started again
+    return units
 
 
 def _read_int(path: Path) -> Optional[int]:
@@ -127,12 +156,8 @@ class CgroupSampler(Sampler):
         self._resolve_cg = resolve_cg
         # Cumulative cpu_usec / io bytes per (unit_path, counter) -> deltas.
         self._deltas = CounterDelta()
-        # Cached list of unit paths and the time it was last refreshed.
-        # -inf, not 0.0: time.monotonic() counts from boot on Linux, so a
-        # recorder started at boot would otherwise skip enumeration (and record
-        # no cgroups) until the host had been up for _ENUM_CACHE_TTL.
-        self._units: list[str] = []
-        self._units_refreshed: float = float("-inf")
+        # The units of the last tick; None before the first.
+        self._units: Optional[dict[str, int]] = None
         self._enabled: bool = False  # set by setup()
 
     def setup(self, ctx: RunContext) -> None:
@@ -151,43 +176,17 @@ class CgroupSampler(Sampler):
                 " v1 環境ではプロセス視点のみで診断します。",
             )
 
-    def _refresh_units(self, ctx: RunContext) -> None:
-        """Enumerate .service/.scope units and cache the result for 5 minutes."""
-        now = time.monotonic()
-        if now - self._units_refreshed < _ENUM_CACHE_TTL:
-            return
-
-        units: list[str] = []
-        root = ctx.cgroup_root
-
-        # Enumerate system.slice/*.(service|scope)
-        sys_slice = root / "system.slice"
-        if sys_slice.is_dir():
-            for entry in sorted(sys_slice.iterdir()):
-                if entry.is_dir() and (
-                    entry.name.endswith(".service") or entry.name.endswith(".scope")
-                ):
-                    units.append(f"system.slice/{entry.name}")
-
-        # user.slice itself (not its sub-directories — follows spec §4.3)
-        user_slice = root / "user.slice"
-        if user_slice.is_dir():
-            units.append("user.slice")
-
-        self._units = units
-        self._units_refreshed = now
-
     def collect(self, ctx: RunContext) -> list[SampleBatch]:
         """Read one tick of cgroup metrics and return ``cg_samples`` rows."""
         if not self._enabled:
             return []
 
-        self._refresh_units(ctx)
+        units = self._refresh_units(ctx.cgroup_root)
 
         ts = time.time()
         rows: list[tuple] = []
 
-        for unit_path in self._units:
+        for unit_path in units:
             # A unit the registry cannot take (a DB that cannot be written)
             # costs its own row, not the whole tick, and keeps its baselines.
             try:
@@ -199,8 +198,8 @@ class CgroupSampler(Sampler):
                 unit_path, _parse_io_stat(unit_dir / "io.stat"), ctx.sys_root
             )
 
-            # Rows are emitted even when the delta columns are still None (first
-            # tick for a unit) so that memory/pids are captured from the start.
+            # Rows are emitted even when the delta columns are still None (the
+            # first tick) so that memory/pids are captured from the start.
             rows.append(
                 make_row(
                     "cg_samples",
@@ -219,6 +218,27 @@ class CgroupSampler(Sampler):
 
         return [SampleBatch(table="cg_samples", rows=rows)]
 
+    def _refresh_units(self, root: Path) -> list[str]:
+        """List the units and give those started since the last tick a baseline of 0.
+
+        The units of the last tick again when they cannot be listed: taking them
+        for ended ones would record all they ever used when they are back.
+        """
+        try:
+            units = _list_units(root)
+        except OSError:
+            return list(self._units or ())
+        if self._units is not None:
+            for unit_path, _ in units.items() - self._units.items():
+                self._deltas.update((unit_path, "cpu"), 0)
+                self._deltas.update_each((unit_path, "io_r"), {})
+                self._deltas.update_each((unit_path, "io_w"), {})
+            for unit_path in self._units.keys() - units.keys():
+                for counter in _COUNTERS:
+                    self._deltas.forget((unit_path, counter))
+        self._units = units
+        return list(units)
+
     def _io_deltas(
         self,
         unit_path: str,
@@ -229,7 +249,7 @@ class CgroupSampler(Sampler):
 
         Each device is differenced on its own and only then added up, so a
         device that starts or stops counting (a loop device detached) is not
-        I/O.  ``(None, None)`` when ``io.stat`` is unreadable or on the unit's
+        I/O.  ``(None, None)`` when ``io.stat`` is unreadable or on the
         first tick; an unreadable tick leaves the baseline in place.
         """
         if devices is None:
