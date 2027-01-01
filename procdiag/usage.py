@@ -658,7 +658,7 @@ def render_text(usage: Usage) -> str:
     lines = [
         *_period_lines(usage.period),
         "",
-        f"ホスト全体 ({every}CPU は 100% = {f'{cpus} ' if cpus else '全'}コアすべて。"
+        f"ホスト全体 ({every}CPU は 100% = {f'{cpus} コアすべて' if cpus else '全コア'}。"
         "* は列でいちばん厳しい値)",
         *_slot_table(slots, clock),
         "",
