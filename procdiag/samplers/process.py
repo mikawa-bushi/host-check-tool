@@ -19,6 +19,12 @@ Key design choices:
   and ``io_write_delta`` columns are set to ``None`` and the instance-level
   counters ``io_denied`` / ``io_total`` are incremented.  T06 uses the ratio
   to report observation quality.
+* **Child I/O** — when a process waits for a child that ended, Linux adds the
+  child's counters to its own ``/proc/<pid>/io``.  What the scans already
+  recorded for the child is taken off the parent again (``_finished_io``), so
+  that a shell waiting for a backup is not listed as the one that wrote it.
+  A process that started since the previous scan counts from 0, so the bytes
+  of its first seconds stay with it.
 * **PSS scrutiny mode** — if a process's ``proc_id`` is in ``pss_targets``
   (populated by T06 rules), the sampler additionally reads
   ``ctx.proc_root/<pid>/smaps_rollup`` and extracts the ``Pss:`` line.
@@ -42,6 +48,7 @@ callable) following the proc_registry contract from design §5.2.
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from contextlib import suppress
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional, Tuple
@@ -68,6 +75,39 @@ class _Reading(NamedTuple):
     num_fds: Optional[int]
     io: Optional[Tuple[int, int]]  # cumulative (read_bytes, write_bytes)
     status: Optional[str]  # psutil.STATUS_* ("zombie", "running", ...)
+
+
+class _Family(NamedTuple):
+    """What ``/proc/<pid>/stat`` says of a process and its children."""
+
+    parent: int
+    faults: int  # minor page faults, its own and those of the children it waited for
+    children_faults: int  # those of the children it waited for
+
+
+class _Seen(NamedTuple):
+    """The counters of a process at its last scan."""
+
+    family: Optional[_Family]
+    io: Optional[Tuple[int, int]]  # cumulative (read_bytes, write_bytes)
+
+
+def _read_family(stat: str) -> Optional[_Family]:
+    """Read a ``/proc/<pid>/stat``, which any user may, or None.
+
+    Not ``psutil.Process.ppid()``: it looks for a reused PID each time, which
+    made a scan a quarter longer.  A plain string, because a ``Path`` for each
+    process costs more than the read.
+    """
+    with suppress(OSError, ValueError, IndexError):
+        with open(stat, "rb", buffering=0) as f:
+            # The name, in parentheses, may hold spaces and parentheses itself.
+            fields = f.read(4096).rpartition(b")")[2].split(None, 9)
+        children_faults = int(fields[8])
+        return _Family(
+            int(fields[1]), int(fields[7]) + children_faults, children_faults
+        )
+    return None
 
 
 def _oom_kills(proc_root: Path) -> Optional[int]:
@@ -180,9 +220,10 @@ class ProcessSampler(Sampler):
         # over a process lifetime, so skip the failing read (and its exception
         # cost — one per process per tick when running non-root) from then on.
         self._io_denied_pids: set[int] = set()
-        # Previous I/O counter values for delta computation.
-        # keyed by (proc_id, pid)
-        self._prev_io: dict[tuple[int, int], tuple[int, int]] = {}
+        # PID -> its counters at its previous scan.
+        self._seen: dict[int, _Seen] = {}
+        # The same of the processes that ended since then.
+        self._ended: dict[int, _Seen] = {}
         # Observation quality counters.
         self.io_denied: int = 0
         self.io_total: int = 0
@@ -210,6 +251,8 @@ class ProcessSampler(Sampler):
         except (RuntimeError, OSError):
             boot_time = None
         self._refresh_pid_cache()
+        ended = self._take_ended()
+        proc_root = str(ctx.proc_root)
 
         for pid, proc in list(self._pid_cache.items()):
             identity = self._identity.get(pid)
@@ -239,11 +282,9 @@ class ProcessSampler(Sampler):
             if reading.status == psutil.STATUS_ZOMBIE:
                 zombies += 1
 
-            # The absence of a _prev_io entry marks the PID's first tick.
-            key = (proc_id, pid)
-            is_first_tick = key not in self._prev_io
+            family = _read_family(f"{proc_root}/{pid}/stat")
             io_read_delta, io_write_delta = self._io_deltas(
-                key, reading.io, is_first_tick
+                pid, _Seen(family, reading.io), ended
             )
 
             # PSS scrutiny mode.
@@ -266,12 +307,6 @@ class ProcessSampler(Sampler):
                     io_write_delta=io_write_delta,
                 )
             )
-
-        # Clean up stale _prev_io entries for pids that no longer exist
-        # (membership-test the cache dict directly — no set rebuild needed).
-        for key in list(self._prev_io):
-            if key[1] not in self._pid_cache:
-                del self._prev_io[key]
 
         counts = make_row(
             "proc_counts",
@@ -311,10 +346,13 @@ class ProcessSampler(Sampler):
         except Exception:
             live_pids = set()
 
+        first_scan = not self._pid_cache
         for pid in live_pids:
             if pid not in self._pid_cache:
                 with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
                     self._pid_cache[pid] = psutil.Process(pid)
+                    if not first_scan:  # started since the previous one
+                        self._seen[pid] = _Seen(_Family(0, 0, 0), (0, 0))
 
         for pid in list(self._pid_cache):
             if pid not in live_pids:
@@ -322,6 +360,9 @@ class ProcessSampler(Sampler):
 
     def _forget(self, pid: int) -> None:
         """Drop every per-PID cache entry for a process that is gone."""
+        seen = self._seen.pop(pid, None)
+        if seen is not None:
+            self._ended[pid] = seen
         self._pid_cache.pop(pid, None)
         self._identity.pop(pid, None)
         self._io_denied_pids.discard(pid)
@@ -464,27 +505,53 @@ class ProcessSampler(Sampler):
             self._record_fd_limits(proc_id, *limits)
             self._fd_limits[proc_id] = limits
 
+    def _take_ended(self) -> dict[int, list[tuple[int, _Seen]]]:
+        """The processes that ended since the last scan, by the PID of their parent."""
+        ended: dict[int, list[tuple[int, _Seen]]] = defaultdict(list)
+        for pid, seen in self._ended.items():
+            if seen.family is not None:
+                ended[seen.family.parent].append((pid, seen))
+        self._ended = {}
+        return ended
+
     def _io_deltas(
-        self,
-        key: Tuple[int, int],
-        io: Optional[Tuple[int, int]],
-        is_first_tick: bool,
+        self, pid: int, now: _Seen, ended: dict[int, list[tuple[int, _Seen]]]
     ) -> Tuple[Optional[int], Optional[int]]:
-        """Return clamped I/O deltas for ``(proc_id, pid)`` and update the baseline.
+        """The bytes *pid* read and wrote itself since its previous scan.
 
-        The first tick only records the baseline.  When I/O is unreadable on
-        the first tick a ``(0, 0)`` sentinel is stored anyway, so the next tick
-        is no longer treated as "first" (its delta stays None while unreadable).
+        The kernel adds the I/O of a child to its parent's when the parent waits
+        for it, and the child's page faults at the same moment.  So the counters
+        each child in *ended* had at its last scan are taken off where the
+        parent's grew by at least as much in every one of them: a parent that
+        ignores SIGCHLD takes over nothing, and an orphan goes to init and not
+        to its grandparent.  What a child did after its last scan is in the
+        parent only, and stays there.
+
+        ``(None, None)`` when the counters cannot be read, and on the first scan
+        of a process that was there before the recording.
         """
-        if io is None:
-            if is_first_tick:
-                self._prev_io[key] = (0, 0)
+        before = self._seen.get(pid)
+        io = now.io or (before.io if before else None)
+        self._seen[pid] = _Seen(now.family, io)
+        if now.io is None or before is None or before.io is None:
             return None, None
-
-        cur_r, cur_w = io
-        deltas: Tuple[Optional[int], Optional[int]] = (None, None)
-        if not is_first_tick:
-            prev_r, prev_w = self._prev_io.get(key, io)
-            deltas = (max(0, cur_r - prev_r), max(0, cur_w - prev_w))
-        self._prev_io[key] = io
-        return deltas
+        read = max(0, now.io[0] - before.io[0])
+        written = max(0, now.io[1] - before.io[1])
+        if now.family is None or before.family is None:
+            return read, written
+        faults = now.family.children_faults - before.family.children_faults
+        children = list(ended.get(pid, ()))
+        while children:
+            child, seen = children.pop()
+            child_read, child_written = seen.io or (0, 0)
+            child_faults = seen.family.faults if seen.family else 0
+            if (
+                child_faults <= faults
+                and child_read <= read
+                and child_written <= written
+            ):
+                faults -= child_faults
+                read -= child_read
+                written -= child_written
+                children += ended.get(child, ())
+        return read, written
