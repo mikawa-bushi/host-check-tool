@@ -110,7 +110,7 @@ class FdLeakRule(ProcessTrendRule, MeasuredRule):
     what = "proc_rollup_1m の fds_max に線形回帰をかけ、増加傾向と R² で判定する"
     why = (
         "FD リークは open() のクローズ忘れによる単調増加として現れる。"
-        "R² > 0.9 は偶発的なスパイクでなく持続的増加であることを担保する"
+        "R² が min_r2 以上であることは、偶発的なスパイクでなく持続的増加であることを担保する"
     )
     manual_commands = [
         "ls /proc/<PID>/fd | wc -l",
@@ -237,7 +237,7 @@ class ThreadLeakRule(ProcessTrendRule, MeasuredRule):
     what = "proc_rollup_1m の threads_max に線形回帰をかけ、増加傾向と R² で判定する"
     why = (
         "スレッドリークはスレッドの生成後に join/detach が漏れる典型的バグ。"
-        "R² > 0.9 は偶発的なスパイクでなく持続的増加であることを担保する"
+        "R² が min_r2 以上であることは、偶発的なスパイクでなく持続的増加であることを担保する"
     )
     manual_commands = [
         "cat /proc/<PID>/status | grep Threads",

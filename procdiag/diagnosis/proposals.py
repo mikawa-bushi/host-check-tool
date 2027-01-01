@@ -450,7 +450,7 @@ def _fd_leak(ev: Evidence) -> str:
             "[根拠] proc_rollup_1m の fds_max に対する線形回帰: "
             f"slope={ev['slope_fd_per_h']:.2f} FD/h、R²={r2}、"
             f"サンプル数={_inert(ev['n'])}、観測期間={span}時間。"
-            "R²>0.9 かつ継続的な増加傾向。"
+            "直線に沿って増え続けています。"
         )
     return "\n".join(
         [
@@ -669,7 +669,7 @@ def _mem_leak(ev: Evidence) -> str:
             "[根拠] proc_rollup_1m の RSS (読み込んだファイルの分を除く) に対する線形回帰: "
             f"slope={ev['slope_mb_per_h']:.2f} MB/h、R²={r2}、"
             f"サンプル数={_inert(ev['n'])}、観測期間={span}時間。"
-            "R²>0.9 かつ継続的な増加傾向。" + grounds,
+            "直線に沿って増え続けています。" + grounds,
             "[暫定対処] "
             + _find_leaking_process(ev)
             + f"`systemctl status {pid}` でこのプロセスを動かしているサービスを"
@@ -1098,7 +1098,7 @@ def _thread_leak(ev: Evidence) -> str:
             "[根拠] proc_rollup_1m の threads_max に対する線形回帰: "
             f"slope={ev['slope_threads_per_h']:.2f} threads/h、R²={r2}、"
             f"サンプル数={_inert(ev['n'])}、観測期間={span}時間。"
-            "R²>0.9 かつ継続的な増加傾向。",
+            "直線に沿って増え続けています。",
             "[暫定対処] "
             + _find_leaking_process(ev)
             + f"`grep Threads /proc/{pid}/status` で現在のスレッド数を確認してください。"
