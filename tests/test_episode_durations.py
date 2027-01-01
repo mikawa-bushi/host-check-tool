@@ -611,6 +611,128 @@ class TestSinglecoreEpisodes:
         assert _run(store, "CPU-SINGLECORE-01") == []
         store.close()
 
+    def _scripts(self, tmp_path, scripts, spans, **kwargs):
+        """Processes 101, 102, ... of ``python <script> --in <letter>``, each at
+        99 % CPU in the minutes ``start <= m < stop`` of its span."""
+        busy = {
+            (i, 100 + i): lambda m, span=span: 99.0 if span[0] <= m < span[1] else None
+            for i, span in enumerate(spans, start=1)
+        }
+        store = self._busy_host(tmp_path, ["python"] * len(spans), busy, **kwargs)
+        for i, script in enumerate(scripts, start=1):
+            store.conn.execute(
+                "UPDATE proc_registry SET cmdline_sample = ? WHERE proc_id = ?",
+                (f"python {script} --in {chr(96 + i)}.json", i),
+            )
+        store.conn.commit()
+        return store
+
+    def test_a_process_is_not_given_the_length_of_the_time_around_it(self, tmp_path):
+        spans = [(0, 17), (17, 24), (24, 30)]
+        scripts = ["/srv/solve.py", "/srv/plot.py", "/srv/pack.py"]
+        store = self._scripts(tmp_path, scripts, spans, quiet=lambda m: True)
+
+        (f,) = _run(store, "CPU-SINGLECORE-01")
+
+        assert "python solve.py (PID 101)" in f.summary
+        assert "17分継続" in f.summary
+        assert f.evidence["duration_minutes"] == 17
+        assert f.evidence["process_cpu_pct"] == 99.0
+        assert "CPU 1 コア分を 17分間使い続けています" in f.proposal
+        assert "ほぼ途切れずに 17分続きました" in f.proposal
+        assert "ほかのプロセスの分も含めて 30分間続きました" in f.proposal
+        assert "python plot.py (PID 102)" in f.proposal
+        store.close()
+
+    @pytest.mark.parametrize("quiet", [True, False])
+    def test_a_script_run_again_and_again_is_one_finding(self, tmp_path, quiet):
+        spans = [(0, 20), (10, 26), (26, 44), (44, 50)]
+        store = self._scripts(
+            tmp_path,
+            ["/srv/solve.py"] * 4,
+            spans,
+            quiet=lambda m: quiet,
+            minutes=50,
+        )
+
+        (f,) = _run(store, "CPU-SINGLECORE-01")
+
+        assert f.summary == (
+            "python solve.py: CPU 1 コア分を使い続けたことが 3回"
+            " (3プロセス, 1 回 16〜20分, PID 101, 103, 102)"
+        )
+        assert [(r["pid"], r["minutes"]) for r in f.evidence["runs"]] == [
+            (101, 20),
+            (103, 18),
+            (102, 16),
+        ]
+        assert "ps -o pid,etime,args -p 101,103,102" in f.proposal
+        assert ("50分間続きました" in f.proposal) is quiet
+        store.close()
+
+    def test_the_pids_of_a_long_series_are_bounded(self, tmp_path):
+        spans = [(15 * k, 15 * k + 15) for k in range(8)]
+        store = self._scripts(tmp_path, ["/srv/solve.py"] * 8, spans, minutes=120)
+
+        (f,) = _run(store, "CPU-SINGLECORE-01")
+
+        assert f.evidence["process_count"] == 8
+        assert "8プロセス, 1 回 15分, PID 101, 102, 103, 104, 105 ほか" in f.summary
+        assert "、ほか 3回" in f.proposal
+        assert "106" not in f.proposal
+        store.close()
+
+    @pytest.mark.parametrize("other", ["/srv/export.py", "/opt/tool/solve.py"])
+    def test_another_program_busy_at_the_same_time_keeps_its_finding(
+        self, tmp_path, other
+    ):
+        scripts = ["/srv/solve.py", "/srv/solve.py", other]
+        store = self._scripts(tmp_path, scripts, [(0, 15), (15, 30), (5, 25)])
+
+        series, alone = _run(store, "CPU-SINGLECORE-01")
+
+        assert series.evidence["process_count"] == 2
+        assert alone.evidence["pid"] == 103
+        assert alone.evidence["duration_minutes"] == 20
+        store.close()
+
+    def test_short_jobs_of_one_script_do_not_add_up_on_a_busy_host(self, tmp_path):
+        spans = [(5 * k, 5 * k + 5) for k in range(6)]
+        store = self._scripts(tmp_path, ["/srv/solve.py"] * 6, spans)
+
+        assert _run(store, "CPU-SINGLECORE-01") == []
+        store.close()
+
+    def test_short_jobs_that_keep_a_quiet_host_busy_in_turn_are_counted(self, tmp_path):
+        spans = [(0, 12), (12, 18), (18, 27), (27, 30)]
+        store = self._scripts(
+            tmp_path, ["/srv/solve.py"] * 4, spans, quiet=lambda m: True
+        )
+
+        (f,) = _run(store, "CPU-SINGLECORE-01")
+
+        assert f.evidence["duration_minutes"] == 30
+        assert f.evidence["top_labels"] == ["python solve.py (PID 101)"]
+        assert f.summary.endswith("上位: python solve.py (PID 101) ほか 3プロセス")
+        assert "4個のプロセスがそれぞれ 1 コア分を 3〜12分使いました" in f.proposal
+        assert "使い続けています" not in f.proposal
+        store.close()
+
+    def test_quiet_times_led_by_one_script_are_one_finding(self, tmp_path):
+        store = self._scripts(
+            tmp_path,
+            ["/srv/solve.py"] * 4,
+            [(0, 10), (10, 20), (30, 42), (42, 55)],
+            quiet=lambda m: not 20 <= m < 30,
+            minutes=55,
+        )
+
+        (f,) = _run(store, "CPU-SINGLECORE-01")
+
+        assert f.evidence["duration_minutes"] == 25
+        assert "続いたことが 2回あり、最も長い回は 25分間です" in f.proposal
+        store.close()
+
     def test_one_minute_without_a_scan_does_not_end_a_runaway_loop(self, tmp_path):
         busy = {(1, 101): lambda m: None if m == 14 else 99.0}
         store = self._busy_host(tmp_path, ["loop"], busy)
@@ -809,6 +931,7 @@ def test_python_advice_is_given_only_when_python_uses_the_most_cpu(top, shown):
         {
             "core_max_pct": 100.0,
             "cpu_avg_pct": 15.0,
+            "core_pct_threshold": 95.0,
             "cpu_avg_limit_pct": 50.0,
             "duration_minutes": 20,
             "top_processes": [top, "python3" if top != "python3" else "bash"],

@@ -26,7 +26,10 @@ Design doc reference: §6.2 CPU-PERIODIC-01 / CPU-SINGLECORE-01 / CPU-SATURATION
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Hashable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 from ..core import (
     Capability,
@@ -38,8 +41,8 @@ from ..core import (
     register,
 )
 from ..spikes import culprits
-from .episodes import MINUTE, sustained_minutes
-from .trend import detect_periodicity, proc_label, script_label
+from .episodes import MINUTE, minutes_range, sustained_minutes
+from .trend import detect_periodicity, proc_label, script_label, script_path
 
 if TYPE_CHECKING:
     from ..storage import Storage
@@ -166,15 +169,21 @@ _ONE_CORE_PROGRAM_MAX_PCT = 150.0
 # automatic throttle) skipped it, or something else took the core.
 _PINNED_MAX_STEP = 2 * MINUTE
 _PINNED_SHARE = 0.9
+_RUNS_SHOWN = 5
 
 
-class _Pinned(NamedTuple):
+class _Run(NamedTuple):
     """One process that used about one core from ``start`` to ``end`` (minutes)."""
 
     proc_id: int
     pid: int
     start: float
     end: float
+    cpu: float  # mean of its minutes at or above the limit
+
+    @property
+    def minutes(self) -> int:
+        return _duration_minutes(self.start, self.end)
 
 
 class _Busy(NamedTuple):
@@ -185,9 +194,45 @@ class _Busy(NamedTuple):
     used: float
 
 
+_Span = tuple[float, float]  # first and last minute, both included
+
+
 def _duration_minutes(start: float, end: float) -> int:
     """Length of the minutes *start* to *end*, both included."""
     return round((end - start) / MINUTE) + 1
+
+
+def _union(spans: Iterable[_Span]) -> list[_Span]:
+    """*spans* in time order, those that touch or overlap joined."""
+    joined: list[_Span] = []
+    for start, end in sorted(spans):
+        if joined and start <= joined[-1][1] + MINUTE:
+            joined[-1] = (joined[-1][0], max(joined[-1][1], end))
+        else:
+            joined.append((start, end))
+    return joined
+
+
+class _Programs:
+    """Which processes are the same program.
+
+    ``proc_id`` is one command line.  Runs of one script with other arguments
+    are one program too; without a script file to go by, the command line is.
+    """
+
+    def __init__(self, identities: dict) -> None:
+        self._identities = identities
+
+    def key(self, proc_id: int) -> Hashable:
+        identity = self._identities.get(proc_id)
+        path = script_path(identity.cmdline) if identity else None
+        return (identity.name, path) if path else proc_id
+
+    def label(self, proc_id: int, pid: Optional[int]) -> str:
+        identity = self._identities.get(proc_id)
+        if identity is None:
+            return proc_label(f"proc_{proc_id}", None, pid)
+        return proc_label(identity.name, script_label(identity.cmdline), pid)
 
 
 @register
@@ -198,6 +243,10 @@ class CpuSinglecoreRule(Rule):
     reported whatever the other cores do: a runaway loop stays one when a build
     or a backup starts beside it.  A program that spreads over several cores is
     not, and neither is a parallel build of short processes.
+
+    A program is reported once: its runs (a series of jobs, or several side by
+    side) are listed in one finding, and so are the times below in which it used
+    the most CPU.  Only a run that is long enough by itself counts as a run.
 
     Without such a process, a minute is saturated when, for half of it, the
     busiest core was at ≥ 95% and the total CPU was below the ceiling, judged per
@@ -267,41 +316,52 @@ class CpuSinglecoreRule(Rule):
             ],
             min_minutes=self.min_consecutive_minutes,
         )
-        pinned = self._pinned(store, raw_rows[0]["ts"], raw_rows[-1]["ts"])
+        runs = self._runs(store, raw_rows[0]["ts"], raw_rows[-1]["ts"])
+        long_runs = [r for r in runs if r.minutes >= self.min_consecutive_minutes]
+        if not quiet and not long_runs:
+            return []
+        programs = _Programs(store.proc_identities())
 
-        # (start, end, what kept the core full, the busiest processes)
-        episodes: list[tuple[float, float, Optional[_Pinned], list[_Busy]]] = []
-        for start, end in quiet:
-            busiest = _busiest(store.proc_cpu_used(start, end))
-            for i, run in enumerate(pinned):
-                if (
-                    busiest
-                    and run.proc_id == busiest[0].proc_id
-                    and run.start <= end
-                    and start <= run.end
-                ):
-                    # The same thing seen twice: one episode, as long as both.
-                    pinned[i] = run._replace(
-                        start=min(run.start, start), end=max(run.end, end)
-                    )
-                    break
+        # program -> the quiet times in which one of its processes led
+        found: dict[Hashable, list[_Span]] = {
+            programs.key(run.proc_id): []
+            for run in long_runs
+            if self._fills_one_core(store, run)
+        }
+        pinned = set(found)
+        for span in quiet:
+            busiest = _busiest(store.proc_cpu_used(*span), programs)
+            key = programs.key(busiest[0].proc_id) if busiest else ("unknown", span)
+            found.setdefault(key, []).append(span)
+
+        findings = []
+        for key, spans in found.items():
+            if key in pinned:
+                own = [r for r in long_runs if programs.key(r.proc_id) == key]
             else:
-                episodes.append((start, end, None, busiest))
-        for run in pinned:
-            busiest = _busiest(store.proc_cpu_used(run.start, run.end))
-            busiest.sort(key=lambda p: p.proc_id != run.proc_id)
-            episodes.append((run.start, run.end, run, busiest))
-        episodes.sort(key=lambda episode: episode[:2])
+                # One rolled-up minute may be a job of a few seconds.
+                own = [
+                    r
+                    for r in runs
+                    if r.minutes >= 2
+                    and programs.key(r.proc_id) == key
+                    and any(r.start <= end and start <= r.end for start, end in spans)
+                ]
+            own.sort(key=lambda r: (-r.minutes, r.start))
+            findings.append(
+                self._finding(
+                    store, raw_rows, key, own, spans, key in pinned, programs, avg_limit
+                )
+            )
+        findings.sort(key=lambda f: f.detected_at)
+        if ncpu:
+            for finding in findings:
+                finding.evidence["cpu_count"] = ncpu
+        return findings
 
-        identities = store.proc_identities() if episodes else {}
-        return [
-            self._finding(store, raw_rows, episode, identities, avg_limit, ncpu)
-            for episode in episodes
-        ]
-
-    def _pinned(self, store: "Storage", since: float, until: float) -> list[_Pinned]:
-        """The processes that kept about one core busy for long enough."""
-        hot: dict[tuple[int, int], list[float]] = {}
+    def _runs(self, store: "Storage", since: float, until: float) -> list[_Run]:
+        """Every time a process kept about one core busy, however short."""
+        hot: dict[tuple[int, int], list[tuple[float, float]]] = {}
         for row in store.rows(
             "proc_rollup_1m",
             since=since // MINUTE * MINUTE,
@@ -310,80 +370,135 @@ class CpuSinglecoreRule(Rule):
             params=(self.process_pct_threshold, _ONE_CORE_PROGRAM_MAX_PCT),
         ):
             if row["pid"] is not None:  # NULL: every process of a program at once
-                hot.setdefault((row["proc_id"], row["pid"]), []).append(row["ts_min"])
+                hot.setdefault((row["proc_id"], row["pid"]), []).append(
+                    (row["ts_min"], row["cpu_avg"])
+                )
 
-        runs: list[_Pinned] = []
+        runs: list[_Run] = []
         for (proc_id, pid), minutes in hot.items():
             begin = 0
             for i in range(1, len(minutes) + 1):
-                if i < len(minutes) and minutes[i] - minutes[i - 1] <= _PINNED_MAX_STEP:
-                    continue
-                run = _Pinned(proc_id, pid, minutes[begin], minutes[i - 1])
-                length = _duration_minutes(run.start, run.end)
                 if (
-                    length >= self.min_consecutive_minutes
-                    and i - begin >= _PINNED_SHARE * length
+                    i < len(minutes)
+                    and minutes[i][0] - minutes[i - 1][0] <= _PINNED_MAX_STEP
                 ):
-                    used = store.proc_cpu_used(run.start, run.end)
-                    program = sum(cpu for (p, _), cpu in used.items() if p == proc_id)
-                    if program <= _ONE_CORE_PROGRAM_MAX_PCT * length:
-                        runs.append(run)
+                    continue
+                count = i - begin
+                cpu = sum(used for _, used in minutes[begin:i]) / count
+                run = _Run(proc_id, pid, minutes[begin][0], minutes[i - 1][0], cpu)
+                if count >= _PINNED_SHARE * run.minutes:
+                    runs.append(run)
                 begin = i
         return runs
+
+    @staticmethod
+    def _fills_one_core(store: "Storage", run: _Run) -> bool:
+        """Whether *run* is the work of its program, not one worker of a pool."""
+        used = store.proc_cpu_used(run.start, run.end)
+        program = sum(cpu for (p, _), cpu in used.items() if p == run.proc_id)
+        return program <= _ONE_CORE_PROGRAM_MAX_PCT * run.minutes
 
     def _finding(
         self,
         store: "Storage",
         raw_rows: list,
-        episode: tuple[float, float, Optional[_Pinned], list[_Busy]],
-        identities: dict,
+        key: Hashable,
+        runs: list[_Run],
+        quiet: list[_Span],
+        pinned: bool,
+        programs: _Programs,
         avg_limit: float,
-        ncpu: Optional[int],
     ) -> Finding:
-        ep_start, ep_end, pinned, busiest = episode
-        names: list[str] = []
-        labels: list[str] = []
-        for process in busiest[:5]:
-            name = store.proc_name(process.proc_id)
-            identity = identities.get(process.proc_id)
-            script = script_label(identity.cmdline) if identity else None
-            names.append(name)
-            labels.append(proc_label(name, script, process.pid))
+        """One program's finding.  *runs* are its own, the longest first."""
+        run_spans = [(r.start, r.end) for r in runs] if pinned else []
+        covered = _union(run_spans + quiet)
+        used: Counter[tuple[int, Optional[int]]] = Counter()
+        for span in covered:
+            used.update(store.proc_cpu_used(*span))
+        busiest = _busiest(used, programs)
+        busiest.sort(key=lambda p: programs.key(p.proc_id) != key)
+        if pinned:
+            busiest[0] = _Busy(runs[0].proc_id, runs[0].pid, 0.0)
+        names = [store.proc_name(p.proc_id) for p in busiest[:5]]
+        labels = [programs.label(p.proc_id, p.pid) for p in busiest[:5]]
 
-        ep_rows = [r for r in raw_rows if ep_start <= r["ts"] < ep_end + MINUTE]
-        cores = [r["cpu_max_core"] for r in ep_rows if r["cpu_max_core"] is not None]
-        totals = [r["cpu_total"] for r in ep_rows if r["cpu_total"] is not None]
+        cores: list[float] = []
+        totals: list[float] = []
+        for start, end in _union(run_spans) if pinned else quiet:
+            first = bisect_left(raw_rows, start, key=_row_ts)
+            last = bisect_left(raw_rows, end + MINUTE, key=_row_ts)
+            for row in raw_rows[first:last]:
+                if row["cpu_max_core"] is not None:
+                    cores.append(row["cpu_max_core"])
+                if row["cpu_total"] is not None:
+                    totals.append(row["cpu_total"])
         core_max_val = max(cores, default=self.core_pct_threshold)
         cpu_avg_val = sum(totals) / len(totals) if totals else 0.0
-        duration_minutes = _duration_minutes(ep_start, ep_end)
+        longest_quiet = max((_duration_minutes(*span) for span in quiet), default=0)
+        duration_minutes = runs[0].minutes if pinned else longest_quiet
 
         evidence = {
             "core_max_pct": round(core_max_val, 1),
             "cpu_avg_pct": round(cpu_avg_val, 1),
+            "core_pct_threshold": self.core_pct_threshold,
             "cpu_avg_limit_pct": round(avg_limit, 1),
             "duration_minutes": duration_minutes,
             "top_processes": names,
             "top_labels": labels,
             "has_python_process": any("python" in name.lower() for name in names),
-            "episode_start": ep_start,
-            "episode_end": ep_end,
+            "episode_start": covered[0][0],
+            "episode_end": covered[-1][1],
         }
-        if ncpu:
-            evidence["cpu_count"] = ncpu
-        if pinned:
-            evidence["pid"] = busiest[0].pid
-            evidence["process_cpu_pct"] = round(busiest[0].used / duration_minutes, 1)
+        if runs:
             evidence["process_pct_threshold"] = self.process_pct_threshold
-            summary = (
-                f"{labels[0]}: CPU 1 コア分を使い続けている"
-                f" ({duration_minutes}分継続, cpu_avg={cpu_avg_val:.1f}%)"
+            evidence["process_count"] = len({(r.proc_id, r.pid) for r in runs})
+            evidence["run_count"] = len(runs)
+            evidence["run_minutes"] = [runs[-1].minutes, runs[0].minutes]
+            evidence["runs"] = [
+                {"pid": r.pid, "start": r.start, "minutes": r.minutes}
+                for r in runs[:_RUNS_SHOWN]
+            ]
+        if pinned:
+            evidence["pid"] = runs[0].pid
+            evidence["process_cpu_pct"] = round(
+                sum(r.cpu * r.minutes for r in runs) / sum(r.minutes for r in runs), 1
             )
+            # A run and the quiet time around it start and end a minute apart.
+            wider = [
+                _duration_minutes(start, end)
+                for start, end in quiet
+                if not any(
+                    r.start - MINUTE <= start and end <= r.end + MINUTE for r in runs
+                )
+            ]
+            if wider:
+                evidence["core_full_minutes"] = max(wider)
+            if len(runs) == 1:
+                summary = (
+                    f"{labels[0]}: CPU 1 コア分を使い続けている"
+                    f" ({duration_minutes}分継続, cpu_avg={cpu_avg_val:.1f}%)"
+                )
+            else:
+                labels[0] = programs.label(runs[0].proc_id, None)
+                pids = list(dict.fromkeys(str(r.pid) for r in runs))
+                summary = (
+                    f"{labels[0]}: CPU 1 コア分を使い続けたことが {len(runs)}回"
+                    f" ({evidence['process_count']}プロセス,"
+                    f" 1 回 {minutes_range(evidence['run_minutes'])},"
+                    f" PID {', '.join(pids[:_RUNS_SHOWN])}"
+                    + (" ほか" if len(pids) > _RUNS_SHOWN else "")
+                    + ")"
+                )
         else:
+            evidence["episode_count"] = len(quiet)
+            others = evidence.get("process_count", 0) - 1
             summary = (
                 f"シングルコア飽和: cpu_max_core={core_max_val:.0f}%"
                 f", cpu_avg={cpu_avg_val:.1f}%"
                 f", {duration_minutes}分継続"
+                + (f" ({len(quiet)}回のうち最長)" if len(quiet) > 1 else "")
                 + (f", 上位: {labels[0]}" if labels else "")
+                + (f" ほか {others}プロセス" if others > 0 else "")
             )
 
         return Finding(
@@ -392,21 +507,31 @@ class CpuSinglecoreRule(Rule):
             subject=names[0] if names else "不明",
             summary=summary,
             evidence=evidence,
-            detected_at=(ep_start, ep_end),
-            confidence=Confidence.HIGH if duration_minutes >= 30 else Confidence.MEDIUM,
+            detected_at=(covered[0][0], covered[-1][1]),
+            confidence=(
+                Confidence.HIGH
+                if max(duration_minutes, longest_quiet) >= 30
+                else Confidence.MEDIUM
+            ),
         )
 
 
-def _busiest(used: dict[tuple[int, Optional[int]], float]) -> list[_Busy]:
+def _row_ts(row: Any) -> float:
+    return row["ts"]
+
+
+def _busiest(
+    used: Mapping[tuple[int, Optional[int]], float], programs: _Programs
+) -> list[_Busy]:
     """The busiest process of each program, from ``Storage.proc_cpu_used``.
 
     Ranked by the CPU of the whole time: a process that peaked once does not
     outrank one that was busy throughout.  A pool of workers is listed once,
     where its busiest process ranks.
     """
-    top: dict[int, _Busy] = {}
+    top: dict[Hashable, _Busy] = {}
     for proc_id, pid in sorted(used, key=lambda p: used[p], reverse=True):
-        top.setdefault(proc_id, _Busy(proc_id, pid, used[proc_id, pid]))
+        top.setdefault(programs.key(proc_id), _Busy(proc_id, pid, used[proc_id, pid]))
     return list(top.values())
 
 

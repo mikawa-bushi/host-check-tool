@@ -478,7 +478,13 @@ _SCRIPT_SUFFIXES = (
 
 
 def script_label(cmdline: Optional[str]) -> Optional[str]:
-    """The file name of the script *cmdline* runs, when it is safe to show.
+    """The file name of the script *cmdline* runs (see :func:`script_path`)."""
+    path = script_path(cmdline)
+    return path.rsplit("/", 1)[-1] if path else None
+
+
+def script_path(cmdline: Optional[str]) -> Optional[str]:
+    """The path of the script *cmdline* runs, when its file name is safe to show.
 
     Only an argument that is a path (with a ``/``) to a file with a script
     extension counts, never one with ``=``, ``:`` or ``@`` in it, and only a
@@ -501,7 +507,7 @@ def script_label(cmdline: Optional[str]) -> Optional[str]:
             and not any(c in "=:@" for c in arg)
             and not any(c.isdigit() for c in name)
         ):
-            return name
+            return arg
         is_program = "/" in arg or name.endswith(_SCRIPT_SUFFIXES)
         if is_program and before and not before.startswith("-"):
             return None  # what follows are its arguments
