@@ -20,6 +20,7 @@ Key design choices that mirror netdiag:
 from __future__ import annotations
 
 import bisect
+import enum
 import heapq
 import logging
 import math
@@ -28,6 +29,7 @@ import shutil
 import sqlite3
 import time
 from collections import defaultdict
+from contextlib import suppress
 from pathlib import Path
 from typing import (
     Any,
@@ -161,6 +163,14 @@ _SET_CG_LAST_SEEN = "UPDATE cgroup_registry SET last_seen=? WHERE cg_id=?"
 _SET_PROC_FD_LIMITS = (
     "UPDATE proc_registry SET fd_soft_limit=?, fd_hard_limit=? WHERE proc_id=?"
 )
+
+
+class FileLoss(enum.Enum):
+    """How the file of an open DB stopped being the one at its path."""
+
+    MOVED = "moved"  # renamed; the open file is intact and has another name
+    DELETED = "deleted"  # or replaced, or moved to another disk; it has no name left
+    EMPTIED = "emptied"  # truncated to 0 bytes; what it held is gone
 
 
 class _Loss(NamedTuple):
@@ -641,6 +651,26 @@ def connect_read_only(path: Path) -> sqlite3.Connection:
 # ---------------------------------------------------------------------------
 
 
+def _identity(st: os.stat_result) -> Tuple[int, int]:
+    return st.st_dev, st.st_ino
+
+
+def _open_files() -> Dict[Tuple[int, int], os.stat_result]:
+    """The files this process has open.
+
+    Opening the DB once more to look at it is no option: closing any descriptor
+    of a file drops the locks SQLite holds on it.
+    """
+    files = {}
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            st = os.stat(f"/proc/self/fd/{fd}")
+        except OSError:
+            continue
+        files[_identity(st)] = st
+    return files
+
+
 class Storage:
     """SQLite backend for procdiag.
 
@@ -673,6 +703,7 @@ class Storage:
             if self._drop_wal_files:
                 drop_idle_wal_files(self.path)
             raise
+        self._file = None if read_only else _identity(self.path.stat())
 
         # In-memory write buffer: table_name -> list[tuple]
         self._buffer: Dict[str, List[tuple]] = defaultdict(list)
@@ -694,6 +725,33 @@ class Storage:
         self._proc_columns_cache: Optional[Dict[tuple, Dict]] = (
             {} if read_only else None
         )
+
+    def file_loss(self) -> Optional[FileLoss]:
+        """Whether the DB at ``path`` is no longer the one this connection writes.
+
+        SQLite does not say: it goes on writing to a file that has no name any
+        more.  ``None`` also when the path cannot be looked up for another
+        reason (a network mount that does not answer).
+        """
+        if self._file is None:
+            return None
+        try:
+            st = self.path.stat()
+            if _identity(st) == self._file:
+                # Never empty once it was opened for writing.
+                return None if st.st_size else FileLoss.EMPTIED
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            return None
+        opened = _open_files().get(self._file)
+        if opened and opened.st_nlink:
+            return FileLoss.MOVED
+        # A checkpoint would move the rows from the -wal, all that will be left
+        # (see ``close``), into a file that is gone.
+        with suppress(sqlite3.Error):
+            self.conn.execute("PRAGMA wal_autocheckpoint=0")
+        return FileLoss.DELETED
 
     # ------------------------------------------------------------------
     # Schema versioning / migrations
@@ -2031,12 +2089,30 @@ class Storage:
     # ------------------------------------------------------------------
 
     def close(self) -> None:
-        """Flush remaining buffer and close the connection, even when the flush fails."""
+        """Flush remaining buffer and close the connection, even when the flush fails.
+
+        SQLite leaves the ``-wal`` of a moved file as it is.  Its rows would be
+        missing from the file, wherever it is now, and be read as part of the
+        next DB at this path, so they are written back first.  When they cannot
+        be (the file was deleted, which a move to another disk does too, or a
+        reader holds them) the ``-wal`` is set aside.  A file that was emptied
+        gets nothing more.
+        """
+        loss = self.file_loss()
+        wal = Path(f"{self.path}-wal")
+        leaves_wal = False
         try:
-            if not self._read_only:
+            if loss in (FileLoss.MOVED, FileLoss.DELETED):
+                with suppress(OSError):
+                    leaves_wal = _identity(wal.stat()) in _open_files()
+            if not self._read_only and loss is not FileLoss.EMPTIED:
                 self.flush(reason="close")
+                if loss is FileLoss.MOVED:
+                    self._truncate_wal()
         finally:
             self.conn.close()
+            if leaves_wal:
+                self._set_wal_aside(wal)
             if self._drop_wal_files:
                 drop_idle_wal_files(self.path)
 
@@ -2045,6 +2121,24 @@ class Storage:
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+    def _set_wal_aside(self, wal: Path) -> None:
+        """Rename what is left in the ``-wal`` of a DB that is no longer there."""
+        saved = wal.with_name(f"{wal.name}.saved")
+        try:
+            if wal.stat().st_size == 0:
+                return
+            wal.replace(saved)
+        except OSError as exc:
+            logger.warning("記録の残り (%s) を別の名前にできません: %s", wal, exc)
+            return
+        logger.warning(
+            "まだ DB のファイルに書いていなかった新しい記録を %s に残しました。"
+            "DB を別の場所へ移したときは、これを移した先のファイルの隣に"
+            "「<移した先のファイル名>-wal」という名前で置くと、続きとして読めます。"
+            "DB を消したのなら、これも消してかまいません",
+            saved,
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers
