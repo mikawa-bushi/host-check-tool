@@ -210,10 +210,10 @@ def test_a_pid_used_again_between_two_scans_is_another_process(
     recording.proc.mkdir()
     (recording.proc / "stat").symlink_to("/proc/stat")
     monkeypatch.setattr(psutil, "PROCFS_PATH", str(recording.proc))
-    with _running(sys.executable, "-c", _SPIN, "batch") as first:
+    with _running(sys.executable, "-c", _SPIN) as first:
         # The second one starts later, as the next owner of a PID does.
         assert first.stdout.readline() == "done\n"
-        with _running(sys.executable, "-c", _IDLE, "server") as second:
+        with _running(sys.executable, "-c", _IDLE) as second:
             recording.pids = [first.pid]
             slot = recording.proc / str(first.pid)
             slot.symlink_to(f"/proc/{first.pid}")
@@ -223,6 +223,7 @@ def test_a_pid_used_again_between_two_scans_is_another_process(
             recording.scan(3)
 
     assert all(cpu is None or cpu >= 0 for cpu in recording.samples("cpu_pct"))
-    programs = [cmdline.rsplit(" ", 1)[1] for cmdline in recording.samples()]
-    assert programs == ["batch"] * 2 + ["server"] * (len(programs) - 2)
-    assert len(programs) >= 4
+    # The end of a long command line is not recorded.
+    spins = ["process_time" in cmdline for cmdline in recording.samples()]
+    assert spins == [True] * 2 + [False] * (len(spins) - 2)
+    assert len(spins) >= 4
