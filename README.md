@@ -304,7 +304,7 @@ user ユニットは `--config` を付ける運用を勧める。付けないと
 `config` を作ったあとに `config.sampling.system_interval = 2` のように書き換えた値も、同じように確かめる。
 間隔・しきい値・容量などの数値に NaN や inf は書けない (`rules.overrides` で書けないのは NaN だけ)。
 ただし、0.6 が通した `budget.throttle_factor` の NaN / inf だけは、断らずに 1.1 として使い、警告を出す。
-`db_path` の相対パスは、この `config.py` のあるフォルダからの位置である。
+`db_path` と `watch_dirs` の相対パスは、この `config.py` のあるフォルダからの位置である。`~` はホームフォルダに展開する。
 
 ```python
 config = ProcdiagConfig(

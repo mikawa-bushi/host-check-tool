@@ -402,7 +402,7 @@ _model = dataclasses.dataclass(init=False)
 class WatchDir(_Model):
     """One entry in the ``watch_dirs`` list."""
 
-    path: str = _field()
+    path: str = _field(dataclasses.MISSING, os.path.expanduser)
     time_budget_sec: float = _field(
         10.0, _positive("time_budget_sec は正の数でなければなりません")
     )
@@ -661,7 +661,7 @@ config = ProcdiagConfig(
         watch_dirs=[
             # WatchDir(path="/var/log", time_budget_sec=10),
             # WatchDir(path="/var/log/journal"),  # DISK-JOURNAL-01 用 (/var/log だけでは測れない)
-            # WatchDir(path="/opt/myapp/data"),
+            # WatchDir(path="~/myapp/data"),  # ~ はホームフォルダ。相対パスはこの config.py のフォルダから
         ],
         cmdline_normalize=True,       # 数字引数をプレースホルダに置換してプロセス台帳爆発を防ぐ
         pss_precheck_interval=3600.0, # PSS精査候補の事前チェック間隔 (秒)。0で無効
@@ -779,12 +779,12 @@ def load_config(path: Optional[Path] = None) -> ProcdiagConfig:
     by netdiag for scenario files — it lets operators use full Python
     expressions in the config without a custom parser.
 
-    A relative ``db_path`` read from a file is relative to that file's folder,
-    so one config names one DB wherever procdiag runs; with no file it stays
-    relative to the current folder.  When there is no DB there but there is one
-    at the same relative path from the current folder, where procdiag looked
-    before, that one is used so an existing unit keeps its history, and
-    :meth:`ProcdiagConfig.db_path_notice` says so.
+    A relative ``db_path`` or watch dir read from a file is relative to that
+    file's folder, so one config names one DB wherever procdiag runs; with no
+    file it stays relative to the current folder.  When there is no DB there
+    but there is one at the same relative path from the current folder, where
+    procdiag looked before, that one is used so an existing unit keeps its
+    history, and :meth:`ProcdiagConfig.db_path_notice` says so.
 
     Raises :class:`ValueError` with a Japanese message on any loading error.
     """
@@ -853,8 +853,12 @@ def load_config(path: Optional[Path] = None) -> ProcdiagConfig:
         raise ValueError(
             f"設定ファイルの読み込みに失敗しました: {path}\n{e}{hint}"
         ) from e
+    folder = Path(os.path.abspath(path)).parent
+    for watched in cfg.sampling.watch_dirs:
+        if watched.path and not os.path.isabs(watched.path):
+            watched.path = str(folder / watched.path)
     if not Path(cfg.db_path).is_absolute():
-        db = Path(os.path.abspath(path)).parent / cfg.db_path
+        db = folder / cfg.db_path
         old = Path(os.path.abspath(cfg.db_path))
         if not os.path.exists(db) and os.path.isfile(old):
             cfg = cfg.copy_with(db_path=str(old))
