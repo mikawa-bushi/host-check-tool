@@ -29,7 +29,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import procdiag
 from procdiag.compare import (
@@ -60,7 +60,12 @@ from procdiag.core import (
     Window,
     configure_rule,
 )
-from procdiag.core.util import dumps_json, neutralize, neutralized_lines
+from procdiag.core.util import (
+    dumps_json,
+    humanize_bytes,
+    neutralize,
+    neutralized_lines,
+)
 from procdiag.diagnosis.cpu import CpuSaturationRule, CpuSinglecoreRule
 from procdiag.diagnosis.engine import holes_note
 from procdiag.diagnosis.io_disk import usable_bytes
@@ -646,7 +651,7 @@ _SVG_PALETTE = ["#4a90d9", "#e06c2b", "#2ba56c"]
 _PSI_DASHES = ["", "6 3", "2 3"]
 
 # Plot-area margins (px) leaving room for the axis and title labels.
-_MARGIN_LEFT = 36
+_MARGIN_LEFT = 54  # the widest y-axis label: "1023.0GB"
 _MARGIN_RIGHT = 8
 _MARGIN_TOP = 16
 _MARGIN_BOTTOM = 20
@@ -735,11 +740,9 @@ class _Plot:
 def _empty_svg(w: int, h: int, label: str) -> str:
     """Placeholder chart shown when a series has no data."""
     return (
-        f'<svg width="{w}" height="{h}" xmlns="http://www.w3.org/2000/svg">'
-        f'<rect width="{w}" height="{h}" fill="#f5f5f5" rx="4"/>'
-        f'<text x="{w//2}" y="{h//2}" text-anchor="middle" '
+        _svg_open(w, h) + f'<text x="{w//2}" y="{h//2}" text-anchor="middle" '
         f'font-size="12" fill="#999">データなし: {_esc(label)}</text>'
-        f"</svg>"
+        "</svg>"
     )
 
 
@@ -792,9 +795,13 @@ def _title_svg(plot: _Plot, label: str) -> str:
 
 
 def _svg_open(w: int, h: int) -> str:
-    """Opening ``<svg>`` tag plus the chart background."""
+    """Opening ``<svg>`` tag plus the chart background.
+
+    With a viewBox the whole chart scales when the page is narrower than it.
+    """
     return (
-        f'<svg width="{w}" height="{h}" xmlns="http://www.w3.org/2000/svg">'
+        f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
+        f'xmlns="http://www.w3.org/2000/svg">'
         f'<rect width="{w}" height="{h}" fill="#fafafa" rx="4"/>'
     )
 
@@ -805,7 +812,7 @@ def _polyline_svg(
     w: int = 720,
     h: int = 120,
     label: str = "",
-    unit: str = "",
+    y_label: Callable[[float], str] = "{:.0f}%".format,
     y_max: float | None = None,
     color: str = "#4a90d9",
     threshold: float | None = None,
@@ -814,7 +821,7 @@ def _polyline_svg(
     """Generate a minimal SVG polyline for *series*.
 
     Downsamples to *w* points maximum so large series don't explode output
-    size.  Draws start/end time labels and a y-axis max label.
+    size.  Draws start/end time labels and the y-axis maximum as *y_label* writes it.
 
     Returns a complete ``<svg>`` element string.
     """
@@ -839,7 +846,7 @@ def _polyline_svg(
 
     return (
         _svg_open(w, h)
-        + _y_max_label_svg(f"{y_max:.0f}{unit}")
+        + _y_max_label_svg(y_label(y_max))
         + _threshold_svg(plot, threshold, threshold_label)
         + plot.line(pts, color)
         + _time_axis_svg(plot, h - 4)
@@ -940,6 +947,7 @@ th { background: #f0f0f0; text-align: left; }
 .quality-block dt { font-weight: bold; float: left; width: 12em; }
 .quality-block dd { margin-left: 13em; }
 .chart-row { margin: .75rem 0; }
+.chart-row svg { max-width: 100%; height: auto; }
 .chart-label { font-size: .85rem; color: #555; margin-bottom: .1rem; }
 .spike-table td { font-size: .82rem; }
 @media print {
@@ -992,6 +1000,7 @@ def render_html(
 
     return f"""<!doctype html>
 <html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{_esc(title)}</title>
 <style>
 {_CSS}
@@ -1164,13 +1173,10 @@ def _charts_section(charts: "ChartData | None") -> str:
     psi_pct = charts.psi_cpu_threshold
     mem_y_max = max(v for _, v in charts.mem_used) * 1.1 if charts.mem_used else None
     svgs = [
-        _polyline_svg(
-            charts.cpu, label="CPU使用率", unit="%", y_max=100.0, color="#4a90d9"
-        ),
+        _polyline_svg(charts.cpu, label="CPU使用率", y_max=100.0, color="#4a90d9"),
         _polyline_svg(
             charts.cpu_max_core,
             label="CPU最大コア",
-            unit="%",
             y_max=100.0,
             color="#e06c2b",
             threshold=core_pct,
@@ -1178,8 +1184,8 @@ def _charts_section(charts: "ChartData | None") -> str:
         ),
         _polyline_svg(
             charts.mem_used,
-            label="メモリ使用量 (bytes)",
-            unit="B",
+            label="メモリ使用量",
+            y_label=lambda used: humanize_bytes(int(used)),
             y_max=mem_y_max,
             color="#2ba56c",
         ),
@@ -1194,7 +1200,6 @@ def _charts_section(charts: "ChartData | None") -> str:
             _polyline_svg(
                 series,
                 label=f"ディスク {mp}",  # escaped once, by the SVG title helper
-                unit="%",
                 y_max=100.0,
                 color="#8e44ad",
             )
