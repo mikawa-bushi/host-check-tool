@@ -109,17 +109,20 @@ class TierScheduler:
         """
         while not stop.is_set():
             now = self._clock()
+            gap_told = False
 
             for job in self._jobs:
                 if now < job.next_t:
                     continue
 
                 # Check for gap: if we are more than 3× the interval late,
-                # record the gap and re-anchor next_t to now.
+                # record the gap and re-anchor next_t to now.  After a freeze or a
+                # suspend every job is late by it: the first one tells.
                 interval = job.current_interval()
                 delay = now - job.next_t
                 if delay > 3.0 * interval:
-                    if self._on_gap is not None and job.reports_gap:
+                    if self._on_gap and job.reports_gap and not gap_told:
+                        gap_told = True
                         try:
                             self._on_gap(delay, job.name)
                         except Exception:

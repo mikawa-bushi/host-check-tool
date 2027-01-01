@@ -215,6 +215,29 @@ class TestTierScheduler:
         assert delay >= 9.0, f"Expected gap ≥9s, got {delay}"
         assert name == "gap_test"
 
+    def test_one_freeze_is_reported_once_even_when_reporting_it_takes_long(self):
+        """Every late job sees the same freeze; a locked DB holds each report for 5 s."""
+        clock = FakeClock(0.0)
+        stop = threading.Event()
+        gaps: List[tuple] = []
+
+        def on_gap(delay: float, name: str) -> None:
+            if not gaps:
+                clock.advance(5.0)
+            gaps.append((delay, name))
+
+        def sleep(_secs: float) -> None:
+            if clock() >= 30.0:
+                stop.set()
+            clock.advance(30.0)
+
+        sched = TierScheduler(clock=clock, sleep=sleep, on_gap=on_gap)
+        sched.add("t1_system", 1.0, lambda: None)
+        sched.add("t2a_cgroup", 5.0, lambda: None)
+        sched.run(stop)
+
+        assert [g for g in gaps if g[0] > 20] == [(29.0, "t1_system")]
+
     def test_on_gap_reanchors_next_t(self):
         """After a gap, only one catch-up fire should happen (no burst)."""
         clock = FakeClock(0.0)
@@ -524,26 +547,6 @@ class TestRecorder:
             assert "by_rss" in top_procs
             top_cgroups = json.loads(row["top_cgroups"])
             assert "by_mem" in top_cgroups
-
-    def test_on_gap_dedupes_simultaneous_job_reports(self, tmp_path: Path):
-        """Jobs reporting the same gap in one iteration record one event (§3-6)."""
-        rec = Recorder(
-            _make_config(),
-            db_path=tmp_path / "gap.db",
-            samplers=_make_samplers(),
-            duration=1.0,
-            clock=FakeClock(0.0),
-            sleep=lambda _s: None,
-        )
-        # Three jobs reporting the same resume gap within one scheduler tick.
-        rec._on_gap(7200.0, "process")
-        rec._on_gap(7200.0, "system")
-        rec._on_gap(7200.0, "cgroup")
-        n = rec._storage.conn.execute(
-            "SELECT COUNT(*) AS c FROM ops_events WHERE kind='gap'"
-        ).fetchone()["c"]
-        rec._storage.close()
-        assert n == 1
 
     def test_ops_events_has_stopped(self, tmp_path: Path):
         """ops_events must contain a 'stopped' row after normal shutdown."""
