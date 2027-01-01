@@ -59,6 +59,8 @@ from __future__ import annotations
 
 import bisect
 import itertools
+import math
+import sqlite3
 from collections import Counter
 from operator import itemgetter
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -881,6 +883,7 @@ class ServiceRestartRule(Rule):
     Restarts within any one hour at or above ``loop_restarts_per_hour`` are a
     crash loop (CRITICAL); ``warn_restarts`` in the window, a failed
     transition, or a unit already failed when recording started is a WARNING.
+    So is one that failed before the window and still was at the end of it.
     Restarts the recorder could not tell from restarts after a clean exit
     (``restart_maybe_clean``) still count, at MEDIUM confidence.  Restarts
     known to follow a clean exit (``restart_clean``) never make a crash loop:
@@ -914,11 +917,19 @@ class ServiceRestartRule(Rule):
             "service_events",
             since=window.start_ts,
             until=store.events_end(window.end_ts),
+            where="kind NOT IN ('still_failed', 'failed_cleared')",
         )
 
         by_unit: dict[str, list] = {}
         for row in rows:
             by_unit.setdefault(row["unit"], []).append(row)
+        still_failed = {
+            unit: row
+            for unit, row in _last_failed_events(store, window).items()
+            if row["kind"] == "still_failed" and row["ts"] >= window.start_ts
+        }
+        for unit, row in still_failed.items():
+            by_unit.setdefault(unit, []).append(row)
 
         findings: list[Finding] = []
         for unit, events in by_unit.items():
@@ -945,6 +956,7 @@ class ServiceRestartRule(Rule):
                 or n_restarts >= self.warn_restarts
                 or n_failed > 0
                 or failed_at_start
+                or unit in still_failed
             )
             if not (abnormal or n_clean >= self.warn_restarts):
                 continue
@@ -967,6 +979,8 @@ class ServiceRestartRule(Rule):
                 parts.append(f"failed {n_failed} 回")
             if failed_at_start:
                 parts.append("記録開始時点で既に failed")
+            if unit in still_failed and not (n_failed or failed_at_start):
+                parts.append("期間の前から failed のまま")
             reason = f" — 原因: {', '.join(results)}" if results else ""
             findings.append(
                 Finding(
@@ -982,6 +996,7 @@ class ServiceRestartRule(Rule):
                         "restarts_clean": n_clean,
                         "failed_count": n_failed,
                         "failed_at_start": failed_at_start,
+                        "still_failed": unit in still_failed,
                         "results": results,
                         "crash_loop": looping,
                         "first_ts": events[0]["ts"],
@@ -992,6 +1007,44 @@ class ServiceRestartRule(Rule):
                 )
             )
         return findings
+
+    def coverage_notes(self, store: "Storage", window: Window) -> tuple[str, ...]:
+        """The units that failed before *window*, with no word of them since.
+
+        procdiag 0.7 and older recorded the change to failed, not its end.
+        """
+        units = [
+            unit
+            for unit, row in _last_failed_events(store, window).items()
+            if row["kind"] != "failed_cleared" and row["ts"] < window.start_ts
+        ]
+        if not units:
+            return ()
+        return (
+            f"{self.rule_id}: 診断した期間より前に failed になったユニットが、その後"
+            "どうなったかは記録にありません (0.7.0 以前の procdiag は failed の終わりを"
+            "記録していません)。`systemctl --failed` で確かめてください: "
+            + "、".join(units),
+        )
+
+
+def _last_failed_events(store: "Storage", window: Window) -> dict[str, sqlite3.Row]:
+    """Each unit's last event about being failed, up to the end of *window*.
+
+    Only those of the recorder that ran then: it looked at every unit when it
+    started, and what an earlier one saw last may have ended in between.
+    """
+    started = [
+        s["started_ts"] for s in store.sessions() if s["started_ts"] <= window.end_ts
+    ]
+    # SQLite takes the other columns from the row with the MAX().
+    rows = store.conn.execute(
+        "SELECT unit, kind, n_restarts, result, MAX(ts) AS ts FROM service_events"
+        " WHERE kind IN ('failed_at_start', 'failed', 'still_failed', 'failed_cleared')"
+        " AND ts BETWEEN ? AND ? GROUP BY unit",
+        (max(started, default=-math.inf), store.events_end(window.end_ts)),
+    )
+    return {row["unit"]: row for row in rows}
 
 
 def _max_in_hour(restarts: list[tuple[float, int]]) -> int:

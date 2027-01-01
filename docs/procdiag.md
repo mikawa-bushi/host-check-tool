@@ -452,7 +452,7 @@ cgroup v2 が存在しない環境では自動的にスキップされ、demotio
 
 ### Tier-3 — サービス / カーネルログ (5 分)
 
-- `ServiceSampler`: systemd が数える自動再起動回数 (`NRestarts`) の増加と failed 遷移だけを
+- `ServiceSampler`: systemd が数える自動再起動回数 (`NRestarts`) の増加と failed 状態だけを
   `service_events` に記録する (cgroup の作り直しは timer 起動の oneshot でも起きるため使わない)。
   確認の間に `NRestarts` が下がったとき (手動の再起動や `systemctl reset-failed` で 0 に戻る) は、
   下がった後の値をその間の再起動回数として数える。0 に戻った後に前回の値以上まで増えると、
@@ -466,7 +466,10 @@ cgroup v2 が存在しない環境では自動的にスキップされ、demotio
   前に出るので、前回の確認より前の行もさかのぼって照らし合わせる。ジャーナルを読めない
   (root または systemd-journal / adm グループが必要) とき、`LogLevelMax=` が warning より低く
   この行が出ないときは `kind=restart_maybe_clean` として記録する。最初の確認で既に failed の
-  ユニットは遷移として数えず、`kind=failed_at_start` として記録する。
+  ユニットは遷移として数えず、`kind=failed_at_start` として記録する。failed が続く間は確認のたびに
+  `kind=still_failed`、failed でなくなったとき (一覧から消えたときも) は `kind=failed_cleared` を
+  記録する。failed になった時刻が診断する期間より前でも、期間の中の行から今も failed と分かる。
+  0.7.0 以前の記録には、この 2 つの行が無い。
 - `KernelLogSampler`: journal のカーネルの行を前回の続き (cursor) から読み、I/O エラー・FS エラー・
   ハングタスク・MCE・segfault・USB 切断・温度制限の行だけを `kernel_events` に記録する。
   cursor は記録した行と同じフラッシュで `meta` の `kernel_log_cursor` に保存し、同じ DB への
@@ -586,7 +589,7 @@ procdiag が「観測できなかった事実」を隠さないよう、以下�
 | `DISK-INODE-01` | io_disk | inode 使用率の高止まり・増加を検出 (容量に空きがあっても書けない状態)。増加の外挿は DISK-FULL-01 と同じく、今のファイルシステムの記録が 6 時間以上あるときだけ。足りないマウントは、DISK-FULL-01 と同じく残り日数の予測の未評価 (あと何時間か) として出す。埋まり始めたばかりのときに直近の数時間の傾きを使うこと、読み取り専用のマウントを判定しないことも同じ。所見に添える容量の使用率も、DISK-FULL-01 と同じく root 以外が書き込める容量に対する値。ファイルシステムの切り分け (UUID の違いと大きさの変化。UUID の無い行は大きさだけ)、1 回きりの大きな増加を傾向としないこと、bind mount を 1 件にまとめることも DISK-FULL-01 と同じ |
 | `FS-READONLY-01` | io_disk | 記録中にファイルシステムが読み取り専用へ切り替わったことを検出。大きさか UUID の違う媒体に差し替えた (書き込み禁止の SD カードを同じ場所にマウントした) ものは切り替わりと数えない。診断する期間より前に切り替わったマウントも、期間の終わりまで読み取り専用のままなら、切り替わった時刻とともに critical で出す (切り替わりは DB に残る `disk_samples` の全体から探す)。期間の途中で書き込めるように戻ったものは出さない。記録の初めから読み取り専用のマウントは、意図したものとみなして出さない (ルート `/` だけは warning) |
 | `UNCLEAN-SHUTDOWN-01` | crash | 記録セッション履歴から、停止処理なしの再起動 (電源断・パニック) を検出 |
-| `SERVICE-RESTART-01` | crash | systemd の自動再起動 (NRestarts) の増加・failed 遷移からクラッシュループを検出 (正常終了の後と分かっている再起動は再起動ループとせず、確信度 low の warning。ジャーナルを読めない・ユニットの `LogLevelMax=` が warning より低く systemd の「Failed with result」行が残らないために見分けられなかった再起動は数えるが、確信度 medium) |
+| `SERVICE-RESTART-01` | crash | systemd の自動再起動 (NRestarts) の増加・failed 遷移からクラッシュループを検出 (正常終了の後と分かっている再起動は再起動ループとせず、確信度 low の warning。ジャーナルを読めない・ユニットの `LogLevelMax=` が warning より低く systemd の「Failed with result」行が残らないために見分けられなかった再起動は数えるが、確信度 medium)。診断する期間より前に failed になったユニットも、期間の最後の確認まで failed のままなら warning にする。期間の途中で failed でなくなったもの、記録を始め直したときに failed でなかったものは出さない。0.7.0 以前の記録は failed の終わりを残していないので、期間より前に failed になったユニットの今の状態は分からない。このときは所見にせず、ユニット名を備考に出して「評価できた範囲では」とし、`compare` は「判定不能」にする |
 | `KERNEL-ERROR-01` | crash | カーネルログの I/O エラー・FS エラー・ハングタスク・MCE・segfault・USB 切断を集計 |
 | `THERMAL-01` | cpu | 高温下での継続的なクロック低下 (サーマルスロットリング) を検出。同じ時刻の CPU 温度とクロック比を突き合わせ、80°C 以上かつ最大の 85% 未満の記録が 25 秒以上 (2 回以上) 続いた期間を数える。記録の間隔が違っても (間隔は期間ごとに前後の記録から読む)、記録が途切れた前後を続いたと数えず、合計時間もその前後の間隔から出す |
 

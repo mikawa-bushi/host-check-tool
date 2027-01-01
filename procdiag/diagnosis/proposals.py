@@ -909,6 +909,8 @@ def _service_restart(ev: Evidence) -> str:
         detected += f"記録中に failed 状態へ {_inert(failed)} 回遷移しました。"
     if failed_at_start:
         detected += "記録を始めて最初の確認の時点で、既に failed 状態でした。"
+    if ev["still_failed"]:
+        detected += "期間の最後の確認でも failed 状態のままです。"
     if results:
         detected += f"systemd が示した終了理由: {_join(results, ', ')}。"
 

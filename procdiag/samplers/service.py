@@ -4,8 +4,13 @@ A service that keeps crashing and being restarted by systemd (``Restart=``)
 looks healthy at any single moment — it is "active" again a few seconds later —
 so the crash loop is invisible to point-in-time checks.  systemd counts those
 automatic restarts per unit (``NRestarts``); this sampler polls the counter
-every few minutes and records an event only when it grows or a unit enters the
+every few minutes and records an event only when it grows or a unit is in the
 ``failed`` state, so the table stays tiny.
+
+A failed unit is recorded at every poll (``failed_at_start`` or ``failed`` once,
+then ``still_failed``) and once more when it is failed no longer
+(``failed_cleared``): a period that holds neither end of the failure still shows
+it.
 
 The cgroup counters are deliberately *not* used for this: a timer-driven
 oneshot service (logrotate, apt-daily, …) gets a fresh cgroup on every normal
@@ -53,7 +58,7 @@ class ServiceSampler(Sampler):
     tier = "T3"
     interval_key = "service_interval"
     capability = Capability.SYSTEMD
-    what = "systemd が自動再起動した回数 (NRestarts) の増加と failed 状態への遷移を記録する"
+    what = "systemd が自動再起動した回数 (NRestarts) の増加と failed 状態を記録する"
     why = (
         "クラッシュ→自動再起動を繰り返すサービスは一瞬で active に戻るため、"
         "その時点の状態確認では見つからない。systemd の再起動回数で検出する"
@@ -68,7 +73,7 @@ class ServiceSampler(Sampler):
         self._enabled = False
         self._journal = False
         self._restarts: Dict[str, int] = {}  # unit -> last seen NRestarts
-        self._failed: Dict[str, bool] = {}  # unit -> was failed at last poll
+        self._failed: set[str] = set()  # the units failed at last poll
         self._last_poll: Optional[float] = None
         self._matched: Dict[str, float] = {}  # unit -> last failure line matched
 
@@ -97,6 +102,7 @@ class ServiceSampler(Sampler):
         ts = time.time()
         since, self._last_poll = self._last_poll, ts
         rows: list[tuple] = []
+        failed: set[str] = set()
         unclassified: Dict[str, tuple[int, float, Optional[str]]] = {}
         for unit, props in info.items():
             result = props.get("Result") or None
@@ -128,15 +134,21 @@ class ServiceSampler(Sampler):
                     lo = max(lo, self._matched.get(unit, lo))
                     unclassified[unit] = (new, lo, result)
                 self._restarts[unit] = n_restarts
-            failed = props.get("ActiveState") == "failed"
-            if failed and not self._failed.get(unit, False):
-                kind = "failed_at_start" if since is None else "failed"
+            if props.get("ActiveState") == "failed":
+                failed.add(unit)
+                if unit in self._failed:
+                    kind = "still_failed"
+                else:
+                    kind = "failed_at_start" if since is None else "failed"
                 rows.append(self._event(ts, unit, kind, 0, result))
-            self._failed[unit] = failed
         # A unit that was collected is loaded again from scratch: counter 0,
         # not failed.
         self._restarts = {u: n for u, n in self._restarts.items() if u in info}
-        self._failed = {u: f for u, f in self._failed.items() if u in info}
+        rows.extend(
+            self._event(ts, unit, "failed_cleared", 0, None)
+            for unit in sorted(self._failed - failed)
+        )
+        self._failed = failed
 
         failures = None
         if unclassified and self._journal:
