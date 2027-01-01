@@ -277,6 +277,37 @@ def test_without_a_config_file_the_default_db_is_in_the_cwd(tmp_path, monkeypatc
     assert load_config(None).db_path == "./procdiag.db"
 
 
+def _watched(config: Path, *paths: str) -> list[str]:
+    dirs = ", ".join(f"WatchDir(path={p!r})" for p in paths)
+    config.write_text(
+        "from procdiag.config import ProcdiagConfig, SamplingConfig, WatchDir\n"
+        f"config = ProcdiagConfig(sampling=SamplingConfig(watch_dirs=[{dirs}]))\n"
+    )
+    return [d.path for d in load_config(config).sampling.watch_dirs]
+
+
+def test_watch_dirs_are_found_like_the_db(tmp_path, monkeypatch):
+    """Relative to the config file's folder, ``~`` the home folder, the rest as written."""
+    site, elsewhere, home = (tmp_path / n for n in ("site", "elsewhere", "home"))
+    site.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("HOME", str(home))
+
+    assert _watched(
+        site / "config.py", "logs", "./data/raw", "~/results", "/var/log/"
+    ) == [
+        str(site / "logs"),
+        str(site / "data" / "raw"),
+        str(home / "results"),
+        "/var/log/",
+    ]
+
+
+def test_a_watch_dir_without_a_path_is_not_the_config_folder(tmp_path):
+    assert _watched(tmp_path / "config.py", "") == [""]
+
+
 def test_a_tilde_db_path_is_the_home_directory(tmp_path, monkeypatch):
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
