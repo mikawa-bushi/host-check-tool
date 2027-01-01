@@ -72,6 +72,9 @@ class Rule:
     requires_schema: tuple[str, ...] = ()
     requires_rows: tuple[str, ...] = ()
     requires_observed: tuple[Capability, ...] = ()
+    # How many days back from the last record a rule that does not read raw
+    # samples may be judged on when nobody chose a period (Engine._widened).
+    _look_back_days: ClassVar[int] = 2
     # Tunables for which 0 or less is meaningless: a cap of 0 hides every
     # finding.  An override of 0 or less is not used (``unusable_overrides``):
     # the rule keeps the default.  It is not refused, because procdiag 0.6 took

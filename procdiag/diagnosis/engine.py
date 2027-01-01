@@ -6,7 +6,9 @@ differences from the netdiag engine:
 - Rules are **independent** — no topological sort is needed.  Each rule
   queries the DB directly; there are no upstream dependencies.
 - The window is determined from the DB's own data (``sys_samples`` min/max
-  timestamps, falling back to rollup tables if raw samples were pruned).
+  timestamps, falling back to rollup tables if raw samples were pruned).  A
+  rule that reads only tables kept longer than the raw samples is judged on a
+  longer one when that window is too short for it (``Engine._widened``).
 - A per-rule minimum observation guard skips rules whose required window is
   longer than the recorded data (with a reasoning note); instantaneous rules
   (``min_observation_hours = 0.0``) still run on short recordings.
@@ -47,10 +49,15 @@ from ..core import (
     covers,
     rule_id_problems,
 )
-from ..core.result import blind_throughout, unobserved_hours
-from ..core.util import local_minute
+from ..core.result import (
+    CHOSEN_PERIOD,
+    RAW_PERIOD,
+    blind_throughout,
+    unobserved_hours,
+)
+from ..core.util import local_minute, parse_duration
 from ..plugins import load_extra_rules, plugin_failures
-from ..storage import OPTIONAL_SAMPLER_TABLES
+from ..storage import OPTIONAL_SAMPLER_TABLES, RAW_TABLES
 from .proposals import PROPOSALS
 
 if TYPE_CHECKING:
@@ -105,6 +112,9 @@ _MIN_HOLE_SECONDS = 300.0
 # ... or than this many sampling steps of a recording that samples more
 # slowly (the recorder calls a job this many intervals late a gap).
 _HOLE_STEPS = 3
+_DAY_SECONDS = 86400.0
+# Raw samples are deleted hourly, so the default period is up to this much off.
+_WORTH_WIDENING_SECONDS = 3600.0
 # Holes listed by name in the quality notes; the rest are only counted.
 _HOLES_LISTED = 5
 
@@ -144,6 +154,8 @@ class _RuleResults:
     measurements: dict[str, list[Measurement]] = field(default_factory=dict)
     config_notes: list[str] = field(default_factory=list)
     unjudged_parts: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Rules judged on a longer period than the diagnosis, by that period.
+    widened: dict[tuple[float, float], list[str]] = field(default_factory=dict)
 
     def not_recorded(self, gap: UncoveredRule) -> None:
         self.reasoning.append(
@@ -152,17 +164,23 @@ class _RuleResults:
         self.uncovered.append(gap)
 
     def too_short(
-        self, rule: Rule, why: str, *, required: float, remaining: float
+        self,
+        rule: Rule,
+        why: str,
+        *,
+        required: float,
+        remaining: float,
+        within: Optional[str],
     ) -> None:
-        self.reasoning.append(f"{rule.rule_id}: {why}")
-        self.skipped.append(
-            SkippedRule(
-                rule_id=rule.rule_id,
-                title=rule.title,
-                required_hours=required,
-                remaining_hours=remaining,
-            )
+        skipped = SkippedRule(
+            rule_id=rule.rule_id,
+            title=rule.title,
+            required_hours=required,
+            remaining_hours=remaining,
+            within=within,
         )
+        self.reasoning.append(f"{rule.rule_id}: {why} ({skipped.wait})")
+        self.skipped.append(skipped)
 
 
 class Engine:
@@ -262,7 +280,8 @@ class Engine:
     ) -> Diagnosis:
         """Evaluate all selected rules and return a :class:`Diagnosis`.
 
-        *window* defaults to the DB's own bounds (``check``); a given window
+        *window* defaults to the DB's own bounds (``check``), and a rule may
+        then be judged on a longer one (see :meth:`_widened`); a given window
         is used verbatim and ``no_data`` then means no system sample inside it.
         Either way its holes (see :func:`_hole_seconds`) are read from the DB
         and are not observed time.
@@ -299,15 +318,13 @@ class Engine:
         load_problems = self._load_extra_rules(reasoning)
 
         # --- Step 1: determine window ---
+        chosen = window is not None
         if window is None:
             window, has_data = self._determine_window(store, reasoning)
         else:
             has_data = store.system_bounds(window.start_ts, window.end_ts) is not None
         if has_data:
-            holes = store.system_holes(
-                window.start_ts, window.end_ts, longer_than=_hole_seconds(store)
-            )
-            window = replace(window, holes=tuple(holes))
+            window = _with_holes(store, window)
         observed_hours = window.observed_hours
 
         if not has_data:
@@ -325,15 +342,20 @@ class Engine:
 
         # --- Step 2: run rules (per-rule observation guard) ---
         rule_classes = self.select(only=only, skip=skip)
-        unobserved = (
-            [p for u in store.unobserved_periods() if (p := u.within(window))]
-            if has_data
-            else []
-        )
+        blind_periods = store.unobserved_periods() if has_data else []
+        unobserved = _cut_to(window, blind_periods)
         results = _RuleResults(reasoning)
-        coverage_cache: dict[tuple[str, str], bool] = {}
+        coverage_cache: dict[tuple[str, str, float], bool] = {}
         for rule_cls in rule_classes:
-            self._run_rule(rule_cls, store, window, coverage_cache, unobserved, results)
+            self._run_rule(
+                rule_cls,
+                store,
+                window,
+                chosen or not has_data,
+                coverage_cache,
+                blind_periods,
+                results,
+            )
 
         # --- Step 3: render proposals ---
         for finding in results.findings:
@@ -362,6 +384,11 @@ class Engine:
         )
         quality.notes[:0] = load_problems
         quality.notes.extend(results.config_notes)
+        quality.notes.extend(
+            f"{', '.join(rules)} は、生データの残る期間より前の記録も使い、"
+            f"{local_minute(start)} 以降の {hours:.1f} 時間で判定しました"
+            for (start, hours), rules in results.widened.items()
+        )
         if has_data:
             quality.notes.extend(_adjusted_config_notes(store, window))
 
@@ -396,33 +423,122 @@ class Engine:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _too_short(
+        self,
+        rule: Rule,
+        store: "Storage",
+        window: Window,
+        coverage_cache: dict[tuple[str, str, float], bool],
+        blind_periods: list[Unobserved],
+    ) -> bool:
+        """Whether a longer *window* may let *rule* judge more."""
+        if not covers(window.observed_hours, rule.min_observation_hours):
+            return True
+        if self._coverage_gap(store, rule, window, coverage_cache, blind_periods):
+            return False
+        return rule.recording_shortfall_hours(store, window) > 0 or any(
+            not covers(window.observed_hours, part.required_hours)
+            for part in rule.pending_parts(store, window)
+        )
+
+    def _widened(
+        self,
+        rule: Rule,
+        store: "Storage",
+        window: Window,
+        coverage_cache: dict[tuple[str, str, float], bool],
+        blind_periods: list[Unobserved],
+    ) -> Window:
+        """The default *window*, longer where *rule* needs it and may have it.
+
+        The default period is what the raw samples cover.  They go after
+        ``retention.raw`` and sooner when the DB reaches its size limit, and on
+        a PC that is off at night they hold a few hours.  A rule whose tables
+        are kept for months is not bound to that.  One that needs hours of
+        recording gets the two days it has under the default retention, and a
+        rule that is still short goes back a day at a time, no further than it
+        needs nor than ``_look_back_days``.
+        """
+        if not _outlives_raw(rule):
+            return window
+        for days in range(Rule._look_back_days, rule._look_back_days + 1):
+            usual = days == Rule._look_back_days and rule.min_observation_hours > 0
+            if not usual and not self._too_short(
+                rule, store, window, coverage_cache, blind_periods
+            ):
+                break
+            recorded = store.system_bounds(
+                window.end_ts - days * _DAY_SECONDS, window.end_ts
+            )
+            if recorded and recorded[0] < window.start_ts - _WORTH_WIDENING_SECONDS:
+                window = _with_holes(store, Window(recorded[0], window.end_ts))
+        return window
+
+    def _limited_to(
+        self,
+        rule: Rule,
+        store: "Storage",
+        window: Window,
+        chosen: bool,
+        required: float,
+    ) -> Optional[str]:
+        """The period that has to hold *required* hours, if it does not just grow.
+
+        None when recording on gets *rule* there.  It does not for a period that
+        was chosen and is over, nor is it certain to for one whose oldest hours
+        drop out as new ones come in.
+        """
+        recorded = store.system_bounds()
+        if recorded is None or covers(window.observed_hours, required):
+            return None
+        if chosen:
+            over = recorded[1] > window.end_ts + _MIN_HOLE_SECONDS
+            return CHOSEN_PERIOD if over else None
+        retention = self.config.retention
+        if _outlives_raw(rule):
+            days = rule._look_back_days
+            kept = min(days * 24, parse_duration(retention.rollup) / 3600.0)
+            period = f"直近 {days:g} 日"
+        else:
+            kept = parse_duration(retention.raw) / 3600.0
+            period = RAW_PERIOD
+        drops_out = recorded[0] < window.start_ts - 60
+        return period if drops_out or not covers(kept, required) else None
+
     def _run_rule(
         self,
         rule_cls: type[Rule],
         store: "Storage",
         window: Window,
-        coverage_cache: dict[tuple[str, str], bool],
-        unobserved: list[Unobserved],
+        chosen: bool,
+        coverage_cache: dict[tuple[str, str, float], bool],
+        blind_periods: list[Unobserved],
         results: _RuleResults,
     ) -> None:
         """Run one rule, or say why it cannot run, into *results*."""
         rule, config_error = configure_rule(rule_cls, self.config)
         eff_min = rule.min_observation_hours
-        if not covers(window.observed_hours, eff_min):
-            results.too_short(
-                rule,
-                "観測時間不足のためスキップ "
-                f"({window.observed_hours:.1f}h < {eff_min:.1f}h)",
-                required=eff_min,
-                remaining=max(eff_min - window.observed_hours, 0.1),
-            )
-            return
-        gap = self._coverage_gap(store, rule, window, coverage_cache, unobserved)
-        if gap is not None:
-            results.not_recorded(gap)
-            return
         measured: Optional[list[Measurement]] = None
         try:
+            diagnosed = window
+            if not chosen:
+                window = self._widened(
+                    rule, store, window, coverage_cache, blind_periods
+                )
+            if not covers(window.observed_hours, eff_min):
+                results.too_short(
+                    rule,
+                    "観測時間不足のためスキップ: "
+                    f"{window.observed_hours:.1f}h < {eff_min:.1f}h",
+                    required=eff_min,
+                    remaining=max(eff_min - window.observed_hours, 0.1),
+                    within=self._limited_to(rule, store, window, chosen, eff_min),
+                )
+                return
+            gap = self._coverage_gap(store, rule, window, coverage_cache, blind_periods)
+            if gap is not None:
+                results.not_recorded(gap)
+                return
             missing = rule.missing_rows(store, window)
             if missing:
                 results.not_recorded(
@@ -437,12 +553,19 @@ class Engine:
             shortfall = rule.recording_shortfall_hours(store, window)
             if shortfall > 0:
                 shortfall = max(shortfall, 0.1)
+                required = window.observed_hours + shortfall
                 results.too_short(
                     rule,
-                    "判定に必要な観測が足りないためスキップ "
-                    f"(あと {shortfall:.1f}h)",
-                    required=window.observed_hours + shortfall,
+                    "判定に必要な観測が足りないためスキップ",
+                    required=required,
                     remaining=shortfall,
+                    # Hours recorded from now on count in full, so only a period
+                    # that is over cannot get them.
+                    within=(
+                        self._limited_to(rule, store, window, chosen, required)
+                        if chosen
+                        else None
+                    ),
                 )
                 return
             if isinstance(rule, MeasuredRule):
@@ -454,12 +577,17 @@ class Engine:
             notes = tuple(rule.coverage_notes(store, window))
             if notes:
                 results.unjudged_parts[rule.rule_id] = notes
-            pending = rule.pending_parts(store, window)
-            if pending:
-                waits = "、".join(
-                    f"{p.part} {p.subject} あと {p.remaining_hours:.1f}h"
-                    for p in pending
+            pending = [
+                replace(
+                    p,
+                    within=self._limited_to(
+                        rule, store, window, chosen, p.required_hours
+                    ),
                 )
+                for p in rule.pending_parts(store, window)
+            ]
+            if pending:
+                waits = "、".join(f"{p.part} {p.subject} {p.wait}" for p in pending)
                 results.reasoning.append(
                     f"{rule.rule_id}: 記録が足りず判定していない部分があります ({waits})"
                 )
@@ -475,6 +603,9 @@ class Engine:
             results.errored.append(rule.rule_id)
             return
         results.evaluated.append(rule.rule_id)
+        if window is not diagnosed:
+            judged_on = (window.start_ts, window.observed_hours)
+            results.widened.setdefault(judged_on, []).append(rule.rule_id)
         if config_error is not None:
             # Said for a rule that ran: a skipped one was not read with the default.
             results.reasoning.append(
@@ -497,11 +628,11 @@ class Engine:
         store: "Storage",
         rule: Rule,
         window: Window,
-        cache: dict[tuple[str, str], bool],
-        unobserved: list[Unobserved],
+        cache: dict[tuple[str, str, float], bool],
+        blind_periods: list[Unobserved],
     ) -> Optional[UncoveredRule]:
         def exists(name: str) -> bool:
-            key = ("schema", name)
+            key = ("schema", name, 0.0)
             if key not in cache:
                 table, _, column = name.partition(".")
                 cache[key] = (
@@ -512,7 +643,7 @@ class Engine:
             return cache[key]
 
         def has_rows(name: str) -> bool:
-            key = ("rows", name)
+            key = ("rows", name, window.start_ts)
             if key not in cache:
                 table, _, column = name.partition(".")
                 if column:
@@ -536,7 +667,11 @@ class Engine:
             return UncoveredRule(
                 rule.rule_id, rule.title, CoverageGap.SCHEMA_MISSING, missing
             )
-        blind = [p for p in unobserved if p.capability in rule.requires_observed]
+        blind = [
+            p
+            for p in _cut_to(window, blind_periods)
+            if p.capability in rule.requires_observed
+        ]
         if blind_throughout(blind, window):
             lacked = tuple(dict.fromkeys(p.capability.value for p in blind))
             return UncoveredRule(
@@ -699,6 +834,24 @@ class Engine:
             throttle_events=throttle_events,
             notes=notes,
         )
+
+
+def _outlives_raw(rule: Rule) -> bool:
+    """Whether every table *rule* needs rows of is kept longer than raw samples."""
+    tables = {name.partition(".")[0] for name in rule.requires_rows}
+    return bool(tables) and not tables & set(RAW_TABLES)
+
+
+def _with_holes(store: "Storage", window: Window) -> Window:
+    """*window* with the stretches in it that were not recorded."""
+    holes = store.system_holes(
+        window.start_ts, window.end_ts, longer_than=_hole_seconds(store)
+    )
+    return replace(window, holes=tuple(holes))
+
+
+def _cut_to(window: Window, periods: list[Unobserved]) -> list[Unobserved]:
+    return [p for u in periods if (p := u.within(window))]
 
 
 def _hole_seconds(store: "Storage") -> float:

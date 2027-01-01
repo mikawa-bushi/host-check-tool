@@ -417,6 +417,9 @@ class MemPressureRule(Rule):
     min_observation_hours = 24.0
     requires_rows = ("sys_rollup_1m", "sys_rollup_1m.psi_mem_max")
     requires_observed = (Capability.PSI,)
+    # Days that recur, not hours in a row, are the evidence, and a PC used a few
+    # hours a day takes a week or more for them.  Older days say nothing about now.
+    _look_back_days = 14
     what = (
         "sys_rollup_1m の psi_mem_max が閾値超の状態が一定時間以上途切れず続いた圧迫を、"
         "間が 6 時間未満なら 1 回とまとめ、前後の swap_out_sum のある回を"
