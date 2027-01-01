@@ -22,8 +22,9 @@ testable logic at module scope.
 from __future__ import annotations
 
 import time
+from collections import deque
 from pathlib import Path
-from typing import Container, Dict, List, Optional, Tuple
+from typing import Container, Deque, Dict, List, Optional, Tuple
 
 import psutil
 
@@ -50,7 +51,10 @@ _PSI_AVG_KEYS = ("avg10", "avg60", "avg300")
 _PSI_USED_KEYS = frozenset({"avg10", "total"})
 # The stretch avg10 covers.  Over a longer one the stalled share is thinned out by
 # what came before, and says less about now than avg10 does.
-_PSI_AVERAGE_USEC = 10e6
+_PSI_AVERAGE_SEC = 10.0
+# The kernel updates avg10 every 2 s, sometimes a little late: a short stall can be
+# over for that long when the average first shows it.
+_PSI_UPDATE_SEC = 2.5
 # /proc/pressure/<file> -> (snapshot key prefix, PSI kinds recorded for it).
 # The cpu file's "full" line is meaningless at the system level, so only
 # "some" is kept for it.
@@ -168,6 +172,8 @@ class SystemSampler(Sampler):
         self._deltas = CounterDelta()
         # When the PSI files were last read (monotonic).
         self._psi_read_at = 0.0
+        # (read at, % of the time since the read before that was stalled, by key).
+        self._psi_shares: Deque[Tuple[float, Dict[str, float]]] = deque()
         # Most recent snapshot exposed to the trigger / recorder.
         self.last_snapshot: Optional[SystemSnapshot] = None
 
@@ -224,9 +230,9 @@ class SystemSampler(Sampler):
 
         # --- PSI (direct /proc read) ---
         psi: Optional[Dict[str, Optional[float]]] = None
-        psi_now: Optional[Dict[str, float]] = None
+        psi_recent: Optional[Dict[str, float]] = None
         if ctx.capabilities.get("psi", False):
-            psi, psi_now = self._read_pressure(ctx.proc_root / "pressure")
+            psi, psi_recent = self._read_pressure(ctx.proc_root / "pressure")
         psi_cols = psi or {}
 
         # --- Self metrics ---
@@ -244,7 +250,7 @@ class SystemSampler(Sampler):
             mem_available=vmem.available,
             swap_out_delta=swap_out_delta,
             psi=psi,
-            psi_now=psi_now,
+            psi_recent=psi_recent,
         )
 
         row = make_row(
@@ -314,16 +320,16 @@ class SystemSampler(Sampler):
     def _read_pressure(
         self, pressure_dir: Path
     ) -> Tuple[Dict[str, Optional[float]], Dict[str, float]]:
-        """Read PSI into snapshot keys (``cpu_some10`` …): averages, and shares now.
+        """Read PSI into snapshot keys (``cpu_some10`` …): averages, recent shares.
 
-        The first dict has the kernel's 10-second averages, the second the
-        percentage of the time since the last call that was stalled (none when
-        that is longer ago than the averages reach).  A file
-        that cannot be read contributes no keys, so the matching
+        The first dict has the kernel's 10-second averages, the second the highest
+        percentage of stalled time between two calls, of those the averages may
+        not show yet (none when the last call is longer ago than they reach).
+        A file that cannot be read contributes no keys, so the matching
         ``sys_samples`` columns are recorded as NULL for that tick.
         """
         read_at = time.monotonic()
-        elapsed_usec = (read_at - self._psi_read_at) * 1e6
+        elapsed = read_at - self._psi_read_at
         self._psi_read_at = read_at
         average: Dict[str, Optional[float]] = {}
         now: Dict[str, float] = {}
@@ -338,9 +344,13 @@ class SystemSampler(Sampler):
                 if total is None:
                     continue
                 stalled_usec = self._deltas.update(f"psi_{key}", int(total))
-                if stalled_usec is not None and 0 < elapsed_usec <= _PSI_AVERAGE_USEC:
-                    now[key] = min(100.0, 100.0 * stalled_usec / elapsed_usec)
-        return average, now
+                if stalled_usec is not None and 0 < elapsed <= _PSI_AVERAGE_SEC:
+                    now[key] = min(100.0, stalled_usec / (elapsed * 1e4))
+        shares = self._psi_shares
+        shares.append((read_at, now))
+        while read_at - shares[0][0] > _PSI_UPDATE_SEC + elapsed:
+            shares.popleft()
+        return average, {key: max(s.get(key, 0.0) for _, s in shares) for key in now}
 
     @staticmethod
     def _read_load1(proc_root: Path) -> Optional[float]:

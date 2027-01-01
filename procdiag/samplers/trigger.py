@@ -18,17 +18,18 @@ Design decisions that mirror alerting.py:
   window reaches ``spike_storm_threshold``, a single ``trigger_type="storm"``
   decision is emitted and the types that fired in the window stay silent until
   the window count falls below ``storm_threshold / 2`` (hysteresis).  A type
-  that has not fired in the window still fires once: a long CPU load must not
-  hide the moment memory runs short.
+  that has not fired in the window still fires once, under its own name: a long
+  CPU load must not hide the moment memory runs short.
 
 * One decision per tick.  When several types are over their limits, the first
   one that may fire does, and the next one at the next tick.
 
 * PSI averages lag: after a load ends, ``avg10`` stays above the limit for ten
   seconds and more, and a spike recorded then names processes that had nothing
-  to do with it.  So the share of time stalled since the last tick
-  (``SystemSnapshot.psi_now``) must be above the limit as well.  A load that
-  keeps the average up has such a tick, so none is missed, only held back to it.
+  to do with it.  So the share of time stalled between two recent ticks
+  (``SystemSnapshot.psi_recent``) must be above the limit as well.  It reaches
+  back as far as the averages can be late, so that a short stall, over before
+  the average shows it, is not missed.
 
 PSI fallback (``psi_available=False``): instead of reading PSI fields the
 trigger uses coarse system metrics from ``SystemSnapshot``:
@@ -128,10 +129,13 @@ class SpikeTrigger:
         if decision is None:
             return None
 
+        first_of_its_kind = not self._fired_lately(decision.trigger_type)
         self._last_fire[decision.trigger_type] = mono_now
         self._fires.append((mono_now, decision.trigger_type))
 
-        if not self._in_storm and len(self._fires) >= threshold:
+        if first_of_its_kind or self._in_storm:
+            return decision
+        if len(self._fires) >= threshold:
             self._in_storm = True
             return SpikeDecision(
                 trigger_type="storm",
@@ -153,10 +157,14 @@ class SpikeTrigger:
         while self._fires and self._fires[0][0] <= cutoff:
             self._fires.popleft()
 
+    def _fired_lately(self, kind: str) -> bool:
+        """Whether *kind* fired within the storm window."""
+        return any(fired == kind for _, fired in self._fires)
+
     def _may_fire(self, decision: SpikeDecision, mono_now: float) -> bool:
         """Whether neither the cooldown of its type nor a storm holds it back."""
         kind = decision.trigger_type
-        if self._in_storm and any(fired == kind for _, fired in self._fires):
+        if self._in_storm and self._fired_lately(kind):
             return False
         last = self._last_fire.get(kind)
         return last is None or mono_now - last >= self._cfg.spike_cooldown_sec
@@ -169,12 +177,12 @@ class SpikeTrigger:
 
     def _evaluate_psi(self, snap: SystemSnapshot) -> Iterator[SpikeDecision]:
         """PSI-based evaluation (kernel ≥ 4.20 with CONFIG_PSI=y)."""
-        average, now = snap.psi or {}, snap.psi_now or {}
+        average, recent = snap.psi or {}, snap.psi_recent or {}
         for trigger_type, key in _PSI_LIMITS:
             limit = getattr(self._cfg, f"psi_{key}")
             value = average.get(key) or 0.0
-            # Without the share of this tick the average alone decides.
-            if value > limit and now.get(key, value) > limit:
+            # Without a share of stalled time the average alone decides.
+            if value > limit and recent.get(key, value) > limit:
                 yield SpikeDecision(
                     trigger_type=trigger_type,
                     reason=f"PSI {key.replace('_', ' ')}={value:.1f} > {limit}",
