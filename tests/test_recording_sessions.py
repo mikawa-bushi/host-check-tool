@@ -35,16 +35,21 @@ class Host:
             ahead,
             0.0,
         )
+        self.suspended, self.suspends = 0.0, {}
         fake = types.SimpleNamespace(
             time=lambda: self.now + self.off,
             monotonic=lambda: self.up,
+            CLOCK_BOOTTIME=time.CLOCK_BOOTTIME,
+            clock_gettime=lambda _: self.up + self.suspended,
             localtime=time.localtime,
             strftime=time.strftime,
         )
         monkeypatch.setattr(storage_mod, "time", fake)
         monkeypatch.setattr(recorder_mod, "time", fake)
         monkeypatch.setattr(
-            psutil, "boot_time", lambda: float(int(self.now + self.off - self.up))
+            psutil,
+            "boot_time",
+            lambda: float(int(self.now + self.off - self.up - self.suspended)),
         )
         monkeypatch.setattr(util, "clock_synchronized", lambda: self.ntp_set)
 
@@ -58,6 +63,9 @@ class Host:
     def sleep(self, seconds):
         self.now += max(seconds, 0.01)
         self.up += max(seconds, 0.01)
+        for at in [at for at in self.suspends if self.up >= at]:
+            self.now += self.suspends[at]
+            self.suspended += self.suspends.pop(at)
         if self.ntp_set:
             self.off = 0.0
 
@@ -216,6 +224,20 @@ def test_a_stop_while_the_recording_starts_is_no_power_cut(
     host.boot()
     host.record(db, HOUR)
     assert _diagnose(db, "UNCLEAN-SHUTDOWN-01").findings == []
+
+
+@pytest.mark.parametrize("seconds", [30, 240, 290, 310, 1200])
+def test_a_suspend_counts_as_time_not_recorded(tmp_path, monkeypatch, seconds):
+    host, db = Host(monkeypatch), str(tmp_path / "d.db")
+    host.boot()
+    host.suspends = {600.0: seconds, 1500.0: seconds}
+    host.record(db, HOUR)
+    with Storage(db, read_only=True) as store:
+        quality = Engine(ProcdiagConfig()).run(store).quality
+    # A hole next to 1-minute rows is known to the minute.
+    assert quality.gap_seconds == pytest.approx(
+        2 * seconds, abs=3 if seconds < 300 else 120
+    )
 
 
 def test_a_second_recorder_on_the_same_db_does_not_start(tmp_path, caplog):
