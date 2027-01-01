@@ -96,6 +96,16 @@ def _fake_command(tmp_path, monkeypatch, name: str, script: str) -> None:
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
 
 
+def _process(*, io_ok: bool) -> MagicMock:
+    """A psutil.Process whose I/O counters can be read or not."""
+    p = MagicMock(spec=psutil.Process)
+    if io_ok:
+        p.io_counters.return_value = MagicMock(read_bytes=100, write_bytes=200)
+    else:
+        p.io_counters.side_effect = psutil.AccessDenied(0)
+    return p
+
+
 def _doctor(tmp_path, monkeypatch, *args: str) -> dict:
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(cli, ["doctor", "--format", "json", *args])
@@ -151,6 +161,13 @@ class TestCheckCgroupV2:
         assert result.status == "degraded"
         assert "cgroup v2 なし" in result.detail
 
+    def test_no_unit_in_sight_is_degraded(self, tmp_path):
+        """A container sees a cgroup v2 tree of its own, without system.slice."""
+        (tmp_path / "cgroup.controllers").write_text("cpu io memory pids\n")
+        result = _check_cgroup_v2(tmp_path)
+        assert result.status == "degraded"
+        assert "コンテナ" in result.detail
+
     def test_nonexistent_cgroup_root_is_degraded(self, tmp_path):
         result = _check_cgroup_v2(tmp_path / "nonexistent")
         assert result.status == "degraded"
@@ -162,17 +179,26 @@ class TestCheckCgroupV2:
 
 
 class TestCheckRoot:
-    def test_returns_info_status(self):
-        result = _check_root()
+    def _detail(self, monkeypatch, *, uid: int, denied: int) -> str:
+        monkeypatch.setattr(os, "geteuid", lambda: uid)
+        procs = [_process(io_ok=i >= denied) for i in range(10)]
+        with patch("procdiag.doctor.psutil.process_iter", return_value=iter(procs)):
+            result = _check_root()
         assert result.name == "root"
         assert result.status == "info"
+        return result.detail
 
-    def test_detail_reflects_uid(self):
-        result = _check_root()
-        if os.geteuid() == 0:
-            assert "root" in result.detail
-        else:
-            assert "非 root" in result.detail
+    def test_a_user_is_told_what_root_would_read(self, monkeypatch):
+        assert "非 root" in self._detail(monkeypatch, uid=1000, denied=8)
+
+    def test_root_reads_every_process(self, monkeypatch):
+        assert "全プロセス" in self._detail(monkeypatch, uid=0, denied=0)
+
+    def test_root_without_the_capability_does_not(self, monkeypatch):
+        """Root in a container lacks CAP_SYS_PTRACE unless it was given."""
+        detail = self._detail(monkeypatch, uid=0, denied=8)
+        assert "全プロセス" not in detail
+        assert "CAP_SYS_PTRACE" in detail
 
     def test_geteuid_exception_still_returns_info(self, monkeypatch):
         def raise_oserror():
@@ -189,17 +215,8 @@ class TestCheckRoot:
 
 
 class TestCheckIoCounters:
-    def _make_proc(self, *, io_ok: bool) -> MagicMock:
-        """Build a psutil.Process mock."""
-        p = MagicMock(spec=psutil.Process)
-        if io_ok:
-            p.io_counters.return_value = MagicMock(read_bytes=100, write_bytes=200)
-        else:
-            p.io_counters.side_effect = psutil.AccessDenied(0)
-        return p
-
     def test_all_ok_returns_ok(self):
-        procs = [self._make_proc(io_ok=True) for _ in range(10)]
+        procs = [_process(io_ok=True) for _ in range(10)]
         with patch("procdiag.doctor.psutil.process_iter", return_value=iter(procs)):
             result = _check_io_counters()
         assert result.name == "io_counters"
@@ -207,7 +224,7 @@ class TestCheckIoCounters:
         assert "100%" in result.detail
 
     def test_half_fail_returns_degraded(self):
-        procs = [self._make_proc(io_ok=(i % 2 == 0)) for i in range(10)]
+        procs = [_process(io_ok=(i % 2 == 0)) for i in range(10)]
         with patch("procdiag.doctor.psutil.process_iter", return_value=iter(procs)):
             result = _check_io_counters()
         assert result.status == "degraded"
@@ -215,24 +232,20 @@ class TestCheckIoCounters:
 
     def test_no_such_process_is_neutral(self):
         """Processes that vanish between list and access are not counted as failures."""
-        p_ok = self._make_proc(io_ok=True)
+        p_ok = _process(io_ok=True)
         p_gone = MagicMock(spec=psutil.Process)
         p_gone.io_counters.side_effect = psutil.NoSuchProcess(0)
-        # 1 success, 1 vanished → total=2, success=1 (50% ok) → degraded? No:
-        # vanished processes are neutral (not counted in total).
-        # But in current impl they ARE counted in total. Let's just assert
-        # the result is degraded (< 100%).
         with patch(
             "procdiag.doctor.psutil.process_iter",
             return_value=iter([p_ok, p_gone]),
         ):
             result = _check_io_counters()
-        # With 1 success out of 2 total: 50% → degraded.
-        assert result.status in ("ok", "degraded")  # depends on impl choice
+        assert result.status == "ok"
+        assert "1/1" in result.detail
 
     def test_miss_rate_counts_every_process(self, tmp_path, monkeypatch):
-        procs = [self._make_proc(io_ok=False) for _ in range(80)]
-        procs += [self._make_proc(io_ok=True) for _ in range(20)]
+        procs = [_process(io_ok=False) for _ in range(80)]
+        procs += [_process(io_ok=True) for _ in range(20)]
         with patch("procdiag.doctor.psutil.process_iter", return_value=iter(procs)):
             check = _doctor(tmp_path, monkeypatch)["io_counters"]
         assert check["status"] == "degraded"
@@ -287,6 +300,14 @@ class TestCheckJournal:
         assert check["status"] == "degraded"
         assert "KERNEL-ERROR-01" in check["detail"]
         assert "DISK-JOURNAL-01" not in check["detail"]
+
+    def test_root_is_not_told_to_become_root(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        with patch("procdiag.doctor.kernlog.journal_readable", return_value=False):
+            result = _check_journal()
+        assert result.status == "degraded"
+        assert "root または" not in result.detail
+        assert "ジャーナル" in result.detail
 
     def test_ok_when_kernel_log_is_readable(self, tmp_path, monkeypatch):
         _fake_command(
