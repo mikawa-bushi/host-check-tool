@@ -16,6 +16,7 @@ from synth import make_db
 import procdiag.snapshot as snap
 from procdiag.cli import cli
 from procdiag.config import ProcdiagConfig, RulesConfig
+from procdiag.core.util import local_minute
 from procdiag.kernlog import KernelEvent
 
 _Part = namedtuple("_Part", "device mountpoint fstype opts")
@@ -172,30 +173,90 @@ class TestChecks:
         assert items["top_cpu"].detail.startswith("hog(pid 999) 95%")
         assert items["top_rss"].detail.startswith("hog(pid 999) 1.0GB")
 
-    def test_kernel_log_counts_a_kill_once_not_its_three_lines(self, monkeypatch):
-        def kill(ts, pid):
-            return [
-                KernelEvent(ts, "oom", "python invoked oom-killer: gfp_mask=0xcc0"),
-                KernelEvent(
-                    ts,
-                    "oom",
-                    "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/app,"
-                    f"task_memcg=/app,task=python,pid={pid},uid=1000",
-                ),
-                KernelEvent(
-                    ts + 0.1,
-                    "oom",
-                    "Memory cgroup out of memory: Killed process "
-                    f"{pid} (python) total-vm:4kB, anon-rss:4kB",
-                ),
-            ]
+    @staticmethod
+    def _kill(ts, pid, name="python", *, cgroup="/app", constraint="NONE"):
+        """The three lines the kernel logs for one kill."""
+        if cgroup:
+            scope = f"constraint=CONSTRAINT_MEMCG,oom_memcg={cgroup}"
+            killed = "Memory cgroup out of memory"
+        else:
+            scope = f"constraint=CONSTRAINT_{constraint},global_oom"
+            killed = "Out of memory"
+        return [
+            KernelEvent(ts, "oom", "sh invoked oom-killer: gfp_mask=0xcc0"),
+            KernelEvent(
+                ts,
+                "oom",
+                f"oom-kill:{scope},task_memcg=/app,task={name},pid={pid},uid=1000",
+            ),
+            KernelEvent(
+                ts + 0.1,
+                "oom",
+                f"{killed}: Killed process {pid} ({name}) total-vm:4kB, anon-rss:4kB",
+            ),
+        ]
 
-        events = [*kill(1.0, 41), *kill(9.0, 42)]
+    @staticmethod
+    def _kernel_detail(monkeypatch, events):
         monkeypatch.setattr(snap.kernlog, "read_events", lambda since: (events, None))
-
         (item,) = snap._check_kernel_log()
+        return item.detail
 
-        assert item.detail == "OOM Killer 2件"
+    def test_kernel_log_counts_a_kill_once_not_its_three_lines(self, monkeypatch):
+        detail = self._kernel_detail(
+            monkeypatch, [*self._kill(1.0, 41), *self._kill(9.0, 42)]
+        )
+
+        assert detail == (
+            f"OOM Killer 2件 (python。最後は {local_minute(9.0)}。"
+            "コンテナやサービスのメモリ上限 (cgroup) が原因)"
+        )
+
+    def test_kernel_log_names_who_was_killed_and_whose_memory_ran_out(
+        self, monkeypatch
+    ):
+        events = [
+            *self._kill(60.0, 40, "node", cgroup=None),
+            *self._kill(120.0, 41),
+            *self._kill(180.0, 42),
+            KernelEvent(200.0, "usb_disconnect", "usb 1-1: USB disconnect"),
+            *self._kill(240.0, 43, "ruby", cgroup=None, constraint="CPUSET"),
+        ]
+
+        assert self._kernel_detail(monkeypatch, events) == (
+            "OOM Killer 4件 (python 2件, node 1件, ruby 1件。"
+            f"最後は {local_minute(240.0)} の ruby。"
+            "2件はコンテナやサービスのメモリ上限 (cgroup) が原因。"
+            "1件はホスト全体のメモリ不足が原因), USB 機器の切断 1件"
+        )
+
+    def test_kernel_log_bounds_the_killed_programs(self, monkeypatch):
+        events = [
+            event
+            for i in range(9)
+            for event in self._kill(60.0 * i, 40 + i, f"worker-{i}")
+        ]
+
+        detail = self._kernel_detail(monkeypatch, events)
+
+        assert "worker-0 1件, worker-1 1件, worker-2 1件, ほか 6件。" in detail
+        assert detail.count("worker-") == 4
+
+    def test_kernel_log_does_not_guess_whose_memory_ran_out(self, monkeypatch):
+        # Before Linux 4.19 this line is the same for a cgroup and the host.
+        line = "Killed process 41 (python) total-vm:4kB, anon-rss:4kB, file-rss:0kB"
+
+        detail = self._kernel_detail(monkeypatch, [KernelEvent(60.0, "oom", line)])
+
+        assert detail == f"OOM Killer 1件 (python。最後は {local_minute(60.0)})"
+
+    def test_a_killed_programs_name_cannot_forge_a_line(self, monkeypatch):
+        detail = self._kernel_detail(monkeypatch, self._kill(60.0, 41, "a\x1b[2Jb"))
+        item = snap.SnapshotItem("カーネル", "kernel_log", "x", "warning", detail)
+
+        text = snap.render_text([item], hostname="h", color=False, ascii_only=True)
+
+        assert "a\\x1b[2Jb" in text and "\x1b" not in text
 
     def test_kernel_log_keeps_an_oom_that_names_no_victim(self, monkeypatch):
         line = "Out of memory and no killable processes..."

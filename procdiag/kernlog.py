@@ -102,6 +102,7 @@ class OomVictim(NamedTuple):
     rss: int  # bytes, 0 when the line has no sizes
     cgroup_limit: bool  # a cgroup reached its limit; the host had memory left
     cgroup: Optional[str]  # path of that cgroup, when the line has it
+    host_wide: bool = False  # the line says the whole host was out of memory
 
 
 # "Killed process 1234 (name) total-vm:..., anon-rss:4kB, file-rss:4kB, ...", with
@@ -109,7 +110,8 @@ class OomVictim(NamedTuple):
 _KILLED = re.compile(r"Killed process (\d+)(?:, UID \d+,)? \((.*)\)")
 _RSS_KB = re.compile(r"\b(?:anon|file|shmem)-rss:(\d+)kB")
 # "oom-kill:constraint=...,oom_memcg=/a,task_memcg=/b,task=name,pid=1234,uid=0",
-# logged just before it from Linux 4.19 on.  No oom_memcg: the whole host.
+# logged just before it from Linux 4.19 on.  No oom_memcg: no cgroup limit, and
+# with CONSTRAINT_NONE the whole host, not the memory nodes a process may use.
 _OOM_KILL = re.compile(
     r"oom-kill:(?:.*?\boom_memcg=(?P<cgroup>.*?),task_memcg=)?"
     r".*\btask=(?P<name>.*),pid=(?P<pid>\d+)"
@@ -130,7 +132,10 @@ def oom_victim(message: str) -> Optional[OomVictim]:
     m = _OOM_KILL.search(message)
     if m:
         cgroup = m["cgroup"]
-        return OomVictim(int(m["pid"]), m["name"], 0, cgroup is not None, cgroup)
+        host_wide = cgroup is None and "constraint=CONSTRAINT_NONE," in message
+        return OomVictim(
+            int(m["pid"]), m["name"], 0, cgroup is not None, cgroup, host_wide
+        )
     return None
 
 
@@ -165,6 +170,7 @@ def oom_kills(lines: Iterable[Tuple[float, str]]) -> List[OomKill]:
             rss=victim.rss or first.rss,
             cgroup_limit=victim.cgroup_limit or first.cgroup_limit,
             cgroup=victim.cgroup or first.cgroup,
+            host_wide=victim.host_wide or first.host_wide,
         )
         kills[i] = OomKill(kills[i].ts, victim, message)
     return kills
