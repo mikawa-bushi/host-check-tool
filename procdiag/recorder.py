@@ -961,7 +961,12 @@ class Recorder:
 
             # Every second at most, so a long system_interval does not stretch
             # the duration.
-            sched.add("_duration_check", min(sc.system_interval, 1.0), _check_duration)
+            sched.add(
+                "_duration_check",
+                min(sc.system_interval, 1.0),
+                _check_duration,
+                reports_gap=False,
+            )
         return sched
 
     def _shut_down(self) -> bool:
