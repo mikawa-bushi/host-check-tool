@@ -190,13 +190,13 @@ class TestSubjects:
         assert (row["verdict"], code) == ("not_evaluable", 1)
         assert row["before"]["why"] == "subject_not_observed"
 
-    def test_the_row_names_the_folder_and_not_only_its_mount(self, tmp_path):
+    def test_the_row_names_the_folder_and_not_its_mount(self, tmp_path):
         _code, (row,) = _compare(
             _recording(tmp_path / "a", _all(_ROOT, _OTHER_FOLDER, _GROWING)),
             _recording(tmp_path / "b", _all(_ROOT, _OTHER_FOLDER)),
             "DISK-GROWTH-01",
         )
-        assert row["subject"] == "/"
+        assert row["subject"] == _LOG
         assert _LOG in row["after"]["detail"]
 
     def test_the_same_filesystem_at_another_mount_point_counts(self, tmp_path):
