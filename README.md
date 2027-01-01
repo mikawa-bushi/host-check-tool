@@ -73,6 +73,7 @@ procdiag bundle
 | `procdiag record` | 常駐ループで CPU/メモリ/ディスクを記録 |
 | `procdiag check` | 記録済みデータに診断ルールを実行し改善提案を出力 (`-o report.html` / `-o report.json` でファイルに) |
 | `procdiag compare` | 対策の前後 (1 つの DB の 2 期間、または 2 つの DB) を同じルール・しきい値で比べる |
+| `procdiag usage` | いつ忙しかったか、何が CPU・メモリ・ディスクを使っていたかを、記録から表示する (既定は最後の 24 時間。`--since` / `--until` で選べる)。診断はしない |
 | `procdiag status` | 記録期間・サンプル数・自己負荷・直近イベントを表示 (生サンプルが期限切れで 1 分集計だけ残った DB も期間を示す。サイズは `-wal` を含む) |
 | `procdiag doctor` | 記録開始前にホストの観測能力 (PSI/cgroup/権限/センサ等) と、設定が書かれたとおり使われるか (自動減速の `throttle_factor`) を診断 |
 | `procdiag explain [RULE\|sampler]` | ルールまたはサンプラーの詳細を表示 (引数なしでルールをカテゴリ別、サンプラーを Tier 別に一覧表示) |
@@ -91,10 +92,11 @@ procdiag check  -o findings.json   # 拡張子で形式を決める (.html/.htm 
 procdiag check  --only MEM-LEAK-01,DISK-FULL-01
 procdiag check  --since "2026-10-01 00:00"   # 期間を選ぶ (既定は生データの残っている期間)
 procdiag compare --at "2026-10-28 09:00" --format json
+procdiag usage  --since "2026-10-28 14:00" --until "2026-10-28 14:30"   # その時間に何が使っていたか
 procdiag status --config /etc/procdiag/config.py   # DB の場所は config の db_path から
 ```
 
-`check` / `status` / `export` / `prune` / `bundle` は `--config` を受け取り、
+`check` / `usage` / `status` / `export` / `prune` / `bundle` は `--config` を受け取り、
 DB の場所 (`db_path`) と保持期間などを設定ファイルから解決する (`--db` 指定が優先)。
 `db_path` の相対パスは、設定ファイルのあるフォルダからの位置になる (どのフォルダで実行しても同じ DB)。
 `~` はホームフォルダに展開する。設定ファイルが無いときの既定は、カレントフォルダの `./procdiag.db` である。
@@ -237,6 +239,7 @@ procdiag compare before.db after.db --format json -o compare.json
 | `3` | どちらかの期間に記録が無い、修正前の critical / warning が修正後に判定不能 (理由は行ごとに出る。記録時間不足なら記録を続ければ判定できるが、名前だけで突き合わせた行と、測っていないディスク・フォルダの行は続けても判定できない)、または検出の行が無く、両方の期間で記録時間が足りず動かなかったルールがある |
 | `4` | 前提条件エラー (期間指定の誤り・1 つの DB で期間が重なる・DB が無い・DB の版が新しすぎる・DB が壊れている・出力先に書けない・コマンドラインの誤り・設定ファイルが無い・読み込めない) |
 
+`procdiag usage` は、表示できたら `0`、期間に記録が無ければ `3`、前提を満たせないときは `4` で終わる。
 `status` / `export` / `bundle` / `prune` / `record` / `init` も、前提を満たせないときは理由を 1 行で示して `4` で終わる。
 DB が開けない (新しい版・壊れている・SQLite でない・ディレクトリ)、`-o` / `--output` / `--out` の出力先が無い・書けない・ディレクトリ、
 `prune` の `--raw` / `--rollup` の形式が違う、`init` の作成先に作れない、などである。
@@ -323,7 +326,7 @@ JSON で設定するクライアントには、次のように書く。
 `procdiag` が見つからないときは、`command -v procdiag` で出る絶対パスを書く。
 しきい値などの設定も使うときは `--config /abs/path/config.py` を付ける。
 
-エージェントが使えるのは `snapshot`・`check`・`compare`・`status`・`doctor`・`explain` で、どれも読み取り専用である。
+エージェントが使えるのは `snapshot`・`check`・`usage`・`compare`・`status`・`doctor`・`explain` で、どれも読み取り専用である。
 記録は始められないので、先に人が `procdiag record` を動かしておく。記録が無くても `snapshot` は使える。
 結果にはホスト名・プロセス名・パスが入り、クライアントを通して AI のサービスに送られることがある。
 くわしくは [docs/procdiag.md](docs/procdiag.md) の「mcp」を参照。
