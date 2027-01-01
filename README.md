@@ -258,8 +258,11 @@ DB を `-wal` ごと、書き込めて空きのあるフォルダへ写す。
 ## systemd 運用
 
 ```bash
+# 設定と記録の置き場をホームフォルダに作る (sudo は付けない)
+procdiag init ~/procdiag
+
 # ユーザー systemd として配置
-procdiag service install --config /etc/procdiag/config.py
+procdiag service install --config ~/procdiag/config.py
 
 # 有効化
 systemctl --user daemon-reload
@@ -269,9 +272,12 @@ systemctl --user enable --now procdiag-record.service
 sudo loginctl enable-linger $USER
 ```
 
+`sudo` で作ったフォルダ (`/etc/procdiag` など) は root のもので、user ユニットはそこに記録できない。
+
 system ユニット (root) として配置する場合:
 
 ```bash
+sudo "$(command -v procdiag)" init /etc/procdiag
 procdiag service print --system --config /etc/procdiag/config.py | sudo tee /etc/systemd/system/procdiag-record.service
 ```
 
