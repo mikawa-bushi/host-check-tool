@@ -677,6 +677,7 @@ def _mem_pressure(ev: Evidence) -> str:
     total_days = _inert(ev["n_total_days"])
     day_equivalents = f"{ev['observed_day_equivalents']:g}"
     full_day_hours = f"{ev['min_day_observed_hours']:g}"
+    observed_day_hours = f"{ev['observed_day_hours']:g}"
     min_swap_out = _inert(humanize_bytes(ev["min_swap_out_bytes"]))
     swap_out = ev["swap_out_total_bytes"]
     recurrence = ev["recurrence_fraction"]
@@ -689,10 +690,10 @@ def _mem_pressure(ev: Evidence) -> str:
             f"{_inert(humanize_bytes(swap_out))} です "
             f"(ピーク psi_mem_max={_inert(ev['peak_psi_mem_max'])})",
             "[根拠] sys_rollup_1m の psi_mem_max 系列をこのホストのローカル日付ごとに"
-            f"まとめ、観測が {full_day_hours} 時間以上ある日と、観測がそれに満たなくても"
+            f"まとめ、観測が {observed_day_hours} 時間以上ある日と、観測がそれに満たなくても"
             f"圧迫日にあたる日を数えた (圧迫日 {pressure_days} / 観測日 {total_days}、"
             f"反復率 {_inert(recurrence)}。圧迫日は 1 日、圧迫のない日は、観測が "
-            f"{full_day_hours} 時間以上ある日の観測時間の中央値 (この記録では "
+            f"{observed_day_hours} 時間以上ある日の観測時間の中央値 (この記録では "
             f"{ev['typical_day_hours']:g} 時間。上限は 24 時間) を 1 日として、"
             "観測できた長さで数えた (1 日を超えれば 1 日)。"
             f"観測日 {total_days} 日は {day_equivalents} 日分になり、"

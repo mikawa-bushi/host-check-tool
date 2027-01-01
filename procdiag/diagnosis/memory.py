@@ -296,6 +296,8 @@ class MemLeakRule(ProcessTrendRule, MeasuredRule):
 # a missing row, or one bad night made of several runs.
 _MEM_PRESSURE_OCCURRENCE_GAP_HOURS: float = 6.0
 _DAY_MINUTES = 24 * 60
+# Share of its usual day a PC must have been recorded for the day to count.
+_USUAL_DAY_SHARE = 0.75
 
 
 def _local_day(ts: float) -> str:
@@ -391,8 +393,9 @@ class MemPressureRule(Rule):
     much swap-out besides theirs: unbroken pressure with swap-out throughout is
     a pressure day every day, with one swap-out minute it is one day.  An
     occurrence's minutes and swap-out are counted once.  A day is *observed*
-    with at least ``min_day_observed_hours`` of PSI rows, or when it is a
-    pressure day: a day with fewer rows (the sliver at an edge of a recording,
+    with at least ``min_day_observed_hours`` of PSI rows (less on a PC used for
+    less than that a day, see ``_day_needs_minutes``), or when it is a pressure
+    day: a day with fewer rows (the sliver at an edge of a recording,
     or a day cut short by a gap or a power loss) is a day only when it already
     holds the pressure.  Fires WARNING when at least ``min_pressure_days`` days
     are pressure days and they are at least ``min_recurrence_fraction`` of the
@@ -401,7 +404,7 @@ class MemPressureRule(Rule):
     hours at an edge of the recording do not outweigh the days that show the
     pattern, and a PC that runs only part of each day is not read as quiet on
     the hours it was off.  The typical day is the median observed time of the
-    days observed for at least ``min_day_observed_hours`` (24 hours at most):
+    days observed for that long (24 hours at most):
     one long day in a recording of short ones does not make the short ones
     count for little.  A recording with fewer than
     ``min_pressure_days`` observed days is reported as not evaluable
@@ -526,16 +529,32 @@ class MemPressureRule(Rule):
         self, observed_minutes: Mapping[str, int], pressure_days: Collection[str]
     ) -> dict[str, bool]:
         """Day -> is it a pressure day, for the days the rule can judge."""
-        need = self.min_day_observed_hours * 60
+        need = self._day_needs_minutes(observed_minutes)
         return {
             day: day in pressure_days
             for day, minutes in observed_minutes.items()
             if minutes >= need or day in pressure_days
         }
 
+    def _day_needs_minutes(self, observed_minutes: Mapping[str, int]) -> float:
+        """Minutes of PSI rows that make a day observed.
+
+        ``min_day_observed_hours``, or on a PC that is used less than that a day,
+        most of its day: three quarters of the day length that half of the
+        recorded minutes belong to.  Without this its quiet days would not be
+        days, and the few with pressure would be all there is to count.
+        """
+        most = self.min_day_observed_hours * 60
+        left = sum(observed_minutes.values()) / 2
+        for minutes in sorted(observed_minutes.values()):
+            left -= minutes
+            if left <= 0:
+                return min(most, _USUAL_DAY_SHARE * minutes)
+        return most
+
     def _typical_day_minutes(self, observed_minutes: Mapping[str, int]) -> float:
-        """The median time observed of the days with ``min_day_observed_hours`` of it."""
-        need = self.min_day_observed_hours * 60
+        """The median time observed of the days observed for long enough."""
+        need = self._day_needs_minutes(observed_minutes)
         whole = [minutes for minutes in observed_minutes.values() if minutes >= need]
         typical = statistics.median(whole) if whole else _DAY_MINUTES
         return float(min(_DAY_MINUTES, typical))
@@ -543,8 +562,8 @@ class MemPressureRule(Rule):
     def recording_shortfall_hours(self, store: "Storage", window: Window) -> float:
         """Hours still to record before ``min_pressure_days`` days are observed.
 
-        A day needs ``min_day_observed_hours`` of PSI rows to count unless it is
-        already a pressure day, so a recording of 24 hours can hold a single
+        A day needs hours of PSI rows (``_day_needs_minutes``) to count unless it
+        is already a pressure day, so a recording of 24 hours can hold a single
         observed day, and "recurs on most days" cannot be judged from it.  The
         answer assumes the recording goes on without gaps and without more
         pressure than the recording already holds.
@@ -628,6 +647,7 @@ class MemPressureRule(Rule):
             "min_pressure_minutes": self.min_pressure_minutes,
             "min_swap_out_bytes": self.min_swap_out_bytes,
             "min_day_observed_hours": self.min_day_observed_hours,
+            "observed_day_hours": round(self._day_needs_minutes(observed) / 60.0, 2),
             "occurrence_gap_hours": _MEM_PRESSURE_OCCURRENCE_GAP_HOURS,
         }
 
