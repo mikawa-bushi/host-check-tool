@@ -34,6 +34,7 @@ class _Kernel:
     def start(self, pid: int, name: str, parent: int = 1) -> None:
         self._table[pid] = SimpleNamespace(
             name=name,
+            code_size=4096,
             parent=parent,
             read=0,
             written=0,
@@ -49,7 +50,7 @@ class _Kernel:
         directory.mkdir(exist_ok=True)
         (directory / "stat").write_text(
             f"{pid} ({p.name}) S {p.parent} 1 1 0 -1 4194560"
-            f" {p.faults} {p.children_faults} 0 0 10 5 0 0 20 0 1 0 100\n"
+            f" {p.faults} {p.children_faults} 0 0 10 5 0 0 20 0 1 0 100 0 0 0 1 1 0\n"
         )
 
     def hide_io(self, pid: int) -> None:
@@ -57,6 +58,7 @@ class _Kernel:
 
     def exec(self, pid: int, name: str) -> None:
         self._table[pid].name = name
+        self._table[pid].code_size += 4096
 
     def write(self, pid: int, n: int) -> None:
         self._table[pid].written += n
@@ -100,7 +102,9 @@ class _Kernel:
         proc.cpu_percent.return_value = 0.0
         proc.cpu_times.return_value = SimpleNamespace(user=0.0, system=0.0)
         proc.create_time.return_value = 0.0
-        proc.memory_info.return_value = SimpleNamespace(rss=0)
+        proc.memory_info.side_effect = lambda: SimpleNamespace(
+            rss=0, text=info().code_size
+        )
         proc.num_threads.return_value = 1
         proc.num_fds.return_value = 3
         proc.rlimit.return_value = (1024, 1024)
@@ -306,8 +310,8 @@ def test_a_program_started_with_exec_keeps_the_bytes_of_its_first_scan(
     kernel.start(10, "start.sh")
     recording.scan()
     kernel.exec(10, "server")
-    for _ in range(6):  # a new name is looked for about once a minute
+    for _ in range(6):
         kernel.write(10, 10 * MB)
         recording.scan()
 
-    assert sum(recording.written.values()) == 60 * MB
+    assert recording.written == {"server": 60 * MB}
