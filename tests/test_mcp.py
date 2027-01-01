@@ -32,6 +32,11 @@ _LEGACY_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 _TOOLS = ["snapshot", "check", "compare", "status", "doctor", "explain"]
 
 
+def _env():
+    # pytest-cov in the children would not find its settings from their folder.
+    return {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE")}
+
+
 class Client:
     """Talks to one server; every line the server writes must be JSON."""
 
@@ -43,7 +48,7 @@ class Client:
             stdout=subprocess.PIPE,
             stderr=self.stderr_file,
             cwd=cwd,
-            env={**os.environ, **(env or {})},
+            env={**_env(), **(env or {})},
         )
         self.lines: queue.Queue = queue.Queue()
         self.ids = 0
@@ -611,6 +616,7 @@ def test_a_client_that_closed_its_end_ends_the_server_quietly(gate, tmp_path):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr,
+            env=_env(),
         )
         try:
 
