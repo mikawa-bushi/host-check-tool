@@ -14,6 +14,7 @@ from datetime import datetime
 import pytest
 from click.testing import CliRunner
 from synth import add_sys_baseline, disk_row, make_db
+from test_rules_v4 import _POLL, _record_session, _unit
 
 from procdiag.cli import cli
 
@@ -144,3 +145,125 @@ class TestReadOnlyMount:
 
         (row,) = data["rows"]
         assert (code, row["verdict"]) == (3, "not_evaluable")
+
+
+_UNIT = "collector.service"
+
+
+def _polls(monkeypatch, *runs):
+    """Runs of the recorder, one after the other, each polling one service.
+
+    A run is ``(first hour, last hour, failed)``; ``failed(hour)`` tells its state.
+    """
+
+    def fill(store, start):
+        for first, last, failed in runs:
+            store.conn.execute(
+                "INSERT INTO sessions (started_ts, boot_time) VALUES (?, ?)",
+                (start + first * _HOUR - 1, start - 999),
+            )
+            hours = [
+                first + k * _POLL / _HOUR for k in range(round((last - first) * 12))
+            ]
+            states = [
+                _unit(0, state="failed", Result="signal") if failed(h) else _unit(0)
+                for h in hours
+            ]
+            _record_session(
+                store,
+                monkeypatch,
+                [{_UNIT: state} for state in states],
+                start=start + first * _HOUR,
+            )
+
+    return fill
+
+
+def _old_recording(*events):
+    """What 0.7.0 recorded: the change to failed, and never the end of it."""
+
+    def fill(store, start):
+        for h in (0, *(h for h, kind in events if kind == "failed_at_start")):
+            store.conn.execute(
+                "INSERT INTO sessions (started_ts, boot_time) VALUES (?, ?)",
+                (start + h * _HOUR - 1, start - 999),
+            )
+        store.buffer(
+            "service_events",
+            [(start + h * _HOUR, _UNIT, kind, 0, "signal") for h, kind in events],
+        )
+
+    return fill
+
+
+class TestFailedUnit:
+    @pytest.mark.parametrize("since", [0, 10], ids=["at-start", "while-recording"])
+    def test_a_unit_failed_since_before_the_window_is_a_warning(
+        self, tmp_path, monkeypatch, since
+    ):
+        db = _recording(tmp_path, _polls(monkeypatch, (0, 72, lambda h: h >= since)))
+
+        code, data = _check(db, "SERVICE-RESTART-01")
+
+        (f,) = data["findings"]
+        assert (code, f["subject"], f["severity"]) == (1, _UNIT, "warning")
+        assert "failed のまま" in f["summary"] and "signal" in f["summary"]
+        assert f["evidence"]["still_failed"] is True
+        assert f["evidence"]["failed_count"] == 0
+
+    def test_compare_does_not_call_it_resolved(self, tmp_path, monkeypatch):
+        db = _recording(tmp_path, _polls(monkeypatch, (0, 72, lambda h: h >= 10)))
+
+        assert _compare(db, "SERVICE-RESTART-01") == (1, [(_UNIT, "unchanged")])
+
+    @pytest.mark.parametrize("repaired", [20, 50], ids=["before", "in-the-window"])
+    def test_a_unit_that_runs_again_is_not_reported(
+        self, tmp_path, monkeypatch, repaired
+    ):
+        db = _recording(
+            tmp_path, _polls(monkeypatch, (0, 72, lambda h: 10 <= h < repaired))
+        )
+
+        code, data = _check(db, "SERVICE-RESTART-01")
+
+        assert (code, data["findings"], data["unjudged_rules"]) == (0, [], [])
+        assert _compare(db, "SERVICE-RESTART-01") == (0, [(_UNIT, "resolved")])
+
+    def test_a_unit_that_runs_when_the_recorder_starts_again_is_not_reported(
+        self, tmp_path, monkeypatch
+    ):
+        db = _recording(
+            tmp_path,
+            _polls(monkeypatch, (0, 30, lambda h: h >= 10), (31, 72, lambda h: False)),
+        )
+
+        code, data = _check(db, "SERVICE-RESTART-01")
+
+        assert (code, data["findings"], data["unjudged_rules"]) == (0, [], [])
+
+    def test_a_recording_that_cannot_tell_says_so(self, tmp_path):
+        db = _recording(tmp_path, _old_recording((10, "failed")))
+
+        code, data = _check(db, "SERVICE-RESTART-01")
+
+        assert (code, data["findings"]) == (0, [])
+        assert data["unjudged_rules"] == ["SERVICE-RESTART-01"]
+        assert any(_UNIT in note for note in data["quality"]["notes"])
+        assert _compare(db, "SERVICE-RESTART-01") == (3, [(_UNIT, "not_evaluable")])
+
+    def test_a_failure_an_earlier_recorder_saw_is_not_in_doubt(self, tmp_path):
+        """The one running now found the unit not failed when it started."""
+        other = "other.service"
+
+        def fill(store, start):
+            _old_recording((10, "failed"), (40, "failed_at_start"))(store, start)
+            store.flush(reason="synth")
+            store.conn.execute(
+                "UPDATE service_events SET unit = ? WHERE kind = 'failed_at_start'",
+                (other,),
+            )
+
+        _, data = _check(_recording(tmp_path, fill), "SERVICE-RESTART-01")
+
+        assert [f["subject"] for f in data["findings"]] == [other]
+        assert data["unjudged_rules"] == []
