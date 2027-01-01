@@ -258,6 +258,30 @@ def test_a_second_recorder_on_the_same_db_does_not_start(tmp_path, caplog):
     assert recorder().run() == 0
 
 
+@pytest.mark.parametrize("link_a_folder", [False, True])
+def test_a_second_recorder_through_a_symlink_does_not_start(
+    tmp_path, caplog, link_a_folder
+):
+    (tmp_path / "data").mkdir()
+    db = tmp_path / "data" / "d.db"
+    if link_a_folder:
+        (tmp_path / "link").symlink_to(tmp_path / "data")
+        linked = tmp_path / "link" / "d.db"
+    else:
+        linked = tmp_path / "link.db"
+        linked.symlink_to(db)
+    results = []
+
+    def recorder(path, **kwargs):
+        config = ProcdiagConfig(db_path=str(path))
+        return Recorder(config, samplers={}, duration=0.05, **kwargs)
+
+    first = recorder(linked, on_start=lambda: results.append(recorder(db).run()))
+    assert first.run() == 0
+    assert results == [1]
+    assert "別の procdiag が記録中" in caplog.text
+
+
 class _Proc:
     """The process of PID 7, as psutil shows it."""
 
