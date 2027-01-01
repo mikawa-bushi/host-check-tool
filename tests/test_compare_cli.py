@@ -633,3 +633,38 @@ class TestBeforePeriodLength:
         data = json.loads(_run("--db", db, "--at", _iso(at), "--format", "json").stdout)
         assert data["after"]["span_hours"] == pytest.approx(40.0, abs=0.1)
         assert data["before"]["span_hours"] == pytest.approx(40.0, abs=0.1)
+
+
+class TestPeriodsThatAreOver:
+    """Recording on does not lengthen a period that has ended."""
+
+    @staticmethod
+    def _periods(now):
+        def period(start_h, end_h):
+            return f"{_iso(now - start_h * _HOUR)}..{_iso(now - end_h * _HOUR)}"
+
+        return "--before", period(20, 12), "--after", period(8, 5)
+
+    def test_a_short_after_period_has_to_be_chosen_longer(self, tmp_path):
+        db, _ = _recording(tmp_path, before_h=12, after_h=12)
+        out = _run("--db", db, *self._periods(time.time())).stdout
+        assert "？ 判定不能" in out
+        assert "修正後: 記録が 3.0 時間のため未評価 (6.0 時間必要)" in out
+        assert "修正後の期間を長くして比べ直してください" in out
+        assert "あと" not in out and "記録を続けて" not in out
+
+    def test_so_it_is_when_no_row_is_left_to_judge(self, tmp_path):
+        db = _clean_db(tmp_path, hours=24)
+        now = time.time()
+        periods = (
+            "--before",
+            f"{_iso(now - 12 * _HOUR)}..{_iso(now - 9 * _HOUR)}",
+            "--after",
+            f"{_iso(now - 8 * _HOUR)}..{_iso(now - 5 * _HOUR)}",
+        )
+        out = _run("--db", db, *periods, "--only", "MEM-LEAK-01").stdout
+        conclusion = out.split("結果:")[1]
+        assert (
+            "判定できません。修正後の期間を長くして比べ直してください。" in conclusion
+        )
+        assert "あと" not in out

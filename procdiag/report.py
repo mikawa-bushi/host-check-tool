@@ -1383,7 +1383,7 @@ def _unevaluated_items(side: Side) -> List[Tuple[str, str]]:
 
 
 _BLOCKED_ADVICE = {
-    Why.TOO_SHORT: "記録時間が足りないものは、記録を続けてから比べ直してください。",
+    Why.TOO_SHORT: "記録時間が足りないものは、{longer}比べ直してください。",
     Why.PAIRED_BY_NAME: (
         "名前だけで突き合わせたものは、記録を続けても判定できません。"
         "行に示した両方の値から判断してください。"
@@ -1395,12 +1395,17 @@ _ROW_REASONS = "理由を行ごとに示しています。"
 def _blocked_conclusion(cmp: Comparison) -> str:
     """Why exit code 3, and for each reason whether recording longer helps."""
     blocked = cmp.blocked_rows
+    longer = "修正後の期間を長くして" if cmp.after_is_over else "記録を続けてから"
     if not blocked:
         hours = cmp.hours_to_judge
         wait = f"あと少なくとも {hours:.1f} 時間、" if hours is not None else ""
-        return f"判定できません。{wait}記録を続けてから比べ直してください。"
+        return f"判定できません。{wait}{longer}比べ直してください。"
     reasons = dict.fromkeys(r.why for r in blocked)
-    advice = [_BLOCKED_ADVICE[w] for w in reasons if w in _BLOCKED_ADVICE]
+    advice = [
+        _BLOCKED_ADVICE[w].format(longer=longer)
+        for w in reasons
+        if w in _BLOCKED_ADVICE
+    ]
     if any(w not in _BLOCKED_ADVICE for w in reasons):
         advice.append(f"それ以外は、{_ROW_REASONS}" if advice else _ROW_REASONS)
     return "判定できない検出があります。" + "".join(advice)

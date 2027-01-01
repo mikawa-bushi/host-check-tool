@@ -516,7 +516,7 @@ class Comparison:
 
         The longest wait among the rules that blocked the verdict; once the after
         recording is that long they run on one side at least, and the comparison
-        speaks for them.  None when no rule blocks it.
+        speaks for them.  None when no rule blocks it, or the period is over.
         """
         rules = {
             rule
@@ -529,9 +529,21 @@ class Comparison:
         waits = [
             r.remaining_hours
             for r in self.after.result.diagnosis.skipped_rules
-            if r.part is None and r.rule_id in rules
+            if r.part is None and r.rule_id in rules and r.within is None
         ]
         return max(waits, default=None)
+
+    @property
+    def after_is_over(self) -> bool:
+        """Whether recording on leaves the after period as short as it is."""
+        return self.after.result is not None and any(
+            r.within is not None for r in self.after.result.diagnosis.skipped_rules
+        )
+
+
+def _to_record(rule: SkippedRule) -> str:
+    """How much longer to record; nothing when that does not lengthen the period."""
+    return f"、あと {rule.remaining_hours:.1f} 時間" if rule.within is None else ""
 
 
 def _rule_gap(side: Side, rule_id: str) -> Optional[Unknown]:
@@ -543,7 +555,7 @@ def _rule_gap(side: Side, rule_id: str) -> Optional[Unknown]:
             return Unknown(
                 Why.TOO_SHORT,
                 f"記録が {diag.quality.span_hours:.1f} 時間のため未評価"
-                f" ({r.required_hours:.1f} 時間必要、あと {r.remaining_hours:.1f} 時間)",
+                f" ({r.required_hours:.1f} 時間必要{_to_record(r)})",
             )
     for r in diag.uncovered_rules:
         if r.rule_id == rule_id:
@@ -763,7 +775,7 @@ def _plain_state(
         return Unknown(
             Why.TOO_SHORT,
             f"{side.name.label}の期間では {subject} の{waiting.part}がまだ判定できていません"
-            f" ({waiting.required_hours:g} 時間の記録が必要、あと {waiting.remaining_hours:.1f} 時間)。"
+            f" ({waiting.required_hours:g} 時間の記録が必要{_to_record(waiting)})。"
             f"検出が無くても{_NOT_SAID[side.name]}",
         )
     blind = _blind(side, rule_id)
