@@ -66,6 +66,17 @@ def test_a_storm_of_one_resource_does_not_hide_the_first_spike_of_another():
     assert fired == ["cpu"] * 4 + ["storm", "io"]
 
 
+def test_the_spike_that_completes_a_storm_is_kept_when_it_is_the_first_of_its_kind():
+    config = TriggerConfig(spike_cooldown_sec=1, spike_storm_threshold=5)
+    busy = _snap(psi={"cpu_some10": 60.0})
+    memory = _snap(psi={"mem_some10": 40.0})
+    trigger = SpikeTrigger(config, psi_available=True)
+
+    fired = _fired(trigger, [busy] * 4 + [memory] + [busy] * 5)
+
+    assert fired == ["cpu"] * 4 + ["memory", "storm"]
+
+
 class _Pressure:
     """A /proc whose cpu pressure the test sets, one tick per second."""
 
@@ -106,7 +117,23 @@ def test_no_spike_for_a_pressure_that_is_over(tmp_path, monkeypatch):
     after = [51.2, 51.2, 43.2, 43.2, 36.5, 36.5, 30.8, 30.8, 25.2, 25.2, 20.6]
     trigger = SpikeTrigger(TriggerConfig(), psi_available=True)
 
-    assert _fired(trigger, [host.snapshot(avg10=a, stalled=0.02) for a in after]) == []
+    host.snapshot(avg10=51.2, stalled=1.0)
+    ended = [host.snapshot(avg10=a, stalled=0.02) for a in after]
+
+    assert _fired(trigger, ended[3:]) == []
+
+
+def test_a_short_stall_is_kept_though_the_average_follows_it_later(
+    tmp_path, monkeypatch
+):
+    # The kernel updates avg10 every 2 s: the stall is over when it shows.
+    host = _Pressure(tmp_path, monkeypatch)
+    trigger = SpikeTrigger(TriggerConfig(), psi_available=True)
+
+    ticks = [(0.0, 0.9), (0.0, 0.1), (0.0, 0.0), (35.0, 0.0), (35.0, 0.0)]
+    stall = [host.snapshot(avg10=a, stalled=share) for a, share in ticks]
+
+    assert _fired(trigger, stall) == ["cpu"]
 
 
 def test_the_spike_of_a_load_that_goes_on_and_off_is_kept(tmp_path, monkeypatch):
