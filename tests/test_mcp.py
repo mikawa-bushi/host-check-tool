@@ -29,7 +29,7 @@ _MODERN = {
     f"{_META}clientCapabilities": {},
 }
 _LEGACY_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
-_TOOLS = ["snapshot", "check", "compare", "status", "doctor", "explain"]
+_TOOLS = ["snapshot", "check", "usage", "compare", "status", "doctor", "explain"]
 
 
 def _env():
@@ -127,9 +127,15 @@ def connect(tmp_path):
 def recording(tmp_path_factory):
     """30 hours in which ``myapp`` leaks, up to now."""
     store = make_db(tmp_path_factory.mktemp("recording"), hours=30)
-    add_sys_baseline(store, hours=30)
+    start = time.time() - 30 * 3600
+    add_sys_baseline(store, hours=30, start_ts=start)
     add_proc_series(
-        store, "myapp", rss_start=200 * _MB, rss_slope_per_h=38 * _MB, hours=30
+        store,
+        "myapp",
+        rss_start=200 * _MB,
+        rss_slope_per_h=38 * _MB,
+        hours=30,
+        start_ts=start,
     )
     store.conn.commit()
     path = store.path
@@ -233,6 +239,7 @@ def test_the_tools_are_read_only_and_take_no_path(connect):
     assert arguments == {
         "snapshot": [],
         "check": ["since", "until", "rules"],
+        "usage": ["since", "until"],
         "compare": ["at", "before", "after", "rules"],
         "status": [],
         "doctor": [],
@@ -251,6 +258,7 @@ def test_every_tool_answers_with_the_text_of_its_command(connect, recording, era
     expected = {
         "snapshot": ({}, "記録状況: 記録中"),
         "check": ({}, "MEM-LEAK-01"),
+        "usage": ({}, "myapp"),
         "compare": ({"at": _local(15)}, "修正後:"),
         "status": ({}, str(recording)),
         "doctor": ({}, "記録 DB の置き場"),
@@ -271,6 +279,8 @@ def test_arguments_reach_the_command(connect, recording):
     early = _text(client.call("check", {"since": since, "until": until}))
     assert "観測期間      : 8.0 時間" in early
     assert since in early
+    used = _text(client.call("usage", {"since": since, "until": until}))
+    assert f"期間: {since} 〜 {until}" in used
     periods = {
         "before": f"{since}..{until}",
         "after": f"{after}..",
