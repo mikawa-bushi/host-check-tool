@@ -104,7 +104,7 @@ def _db_guard(*dbs: object) -> Iterator[None]:
     or a directory.  Without this each of them is a traceback and exit code 1,
     which reads as "problems found" to a cron job or CI step.
     """
-    from .storage import StorageVersionError
+    from .storage import StorageVersionError, wal_holds_data
 
     shown = ", ".join(str(db) for db in dbs)
     try:
@@ -119,12 +119,19 @@ def _db_guard(*dbs: object) -> Iterator[None]:
                 _fail(
                     f"DB を使えません: {db} (ディレクトリです。DB ファイルを指定してください)"
                 )
-        hint = (
-            " DB のあるフォルダに書き込めないため、記録が動いている間は読めません。"
-            "記録と同じユーザーで実行してください。"
-            if "readonly" in str(exc)
-            else ""
-        )
+        hint = ""
+        if "readonly" in str(exc):
+            hint = (
+                " DB のあるフォルダに書き込めないため、記録が動いている間は読めません。"
+                "記録と同じユーザーで実行してください。"
+            )
+        elif any(e in str(exc) for e in ("disk I/O error", "unable to open")) and any(
+            wal_holds_data(Path(db)) for db in dbs
+        ):
+            hint = (
+                "。新しい記録が DB の隣の -wal に残っていて、読むには空き容量が要ります。"
+                "ディスクが満杯なら、空きを作るか、DB を -wal ごと別のディスクへ写してください"
+            )
         _fail(f"{_db_error(exc, shown)}{hint}")
 
 
