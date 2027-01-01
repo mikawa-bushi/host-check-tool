@@ -64,3 +64,8 @@ def sustained_minutes(
         for minute, rows in sorted(hot_rows.items())
     ]
     return find_sustained_episodes(minutes, min_consecutive=min_minutes)
+
+
+def minutes_range(shortest_longest: Sequence[int]) -> str:
+    """``16〜20分``, or ``16分`` when both are the same."""
+    return "〜".join(map(str, dict.fromkeys(shortest_longest))) + "分"
