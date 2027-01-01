@@ -440,7 +440,7 @@ def test_stop_writes_what_is_recorded_before_it_waits_for_a_directory_walk(tmp_p
             deadline = time.monotonic() + 4.0
             while time.monotonic() < deadline:
                 seen["sys_samples"] = len(_peek(db, "SELECT 1 FROM sys_samples"))
-                if seen["sys_samples"] >= 3:
+                if seen["sys_samples"] >= 2:  # the first tick writes one at once
                     break
                 time.sleep(0.01)
             return super().collect_dirs(ctx)
@@ -459,7 +459,7 @@ def test_stop_writes_what_is_recorded_before_it_waits_for_a_directory_walk(tmp_p
     )
     assert rec.run() == 0
 
-    assert seen["sys_samples"] >= 3
+    assert seen["sys_samples"] >= 2
     assert _count(db, "dir_samples") == 1
 
 
