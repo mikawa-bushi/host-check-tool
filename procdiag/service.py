@@ -93,18 +93,28 @@ def _absolute(option: str, value: str) -> str:
     return os.path.abspath(os.path.expanduser(value))
 
 
+def _own_command() -> list[str]:
+    """The command that starts this procdiag.
+
+    Not the one a shell finds first on PATH, which can be another version.  Under
+    ``python -m`` there is no script to name: the installed one on PATH, else the
+    module, so that it works from a source checkout.
+    """
+    script = sys.argv[0]
+    if os.path.basename(script) == "procdiag" and os.path.isfile(script):
+        return [os.path.abspath(script)]
+    exe = shutil.which("procdiag")
+    return [os.path.abspath(exe)] if exe else [sys.executable, "-m", "procdiag.cli"]
+
+
 def _exec_argv(
     config_path: Optional[str], db_path: Optional[str], duration: Optional[str]
 ) -> list[str]:
     """The ``record`` command line the unit runs, every path absolute.
 
-    Prefers the installed ``procdiag`` binary from PATH; falls back to
-    ``<sys.executable> -m procdiag.cli`` so it works from a source checkout.
     Raises :class:`ValueError` for an empty path or an invalid *duration*.
     """
-    exe = shutil.which("procdiag")
-    argv = [os.path.abspath(exe)] if exe else [sys.executable, "-m", "procdiag.cli"]
-    argv.append("record")
+    argv = [*_own_command(), "record"]
     if config_path is not None:
         argv += ["--config", _absolute("--config", config_path)]
     if db_path is not None:
@@ -220,7 +230,7 @@ def system_print_command(
     Paths are absolute so the command works from any folder; the result is
     quoted for a POSIX shell.
     """
-    words = ["procdiag", "service", "print", "--system"]
+    words = [*_own_command(), "service", "print", "--system"]
     if config_path is not None:
         words += ["--config", _absolute("--config", config_path)]
     if db_path is not None:
