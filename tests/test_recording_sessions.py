@@ -1,5 +1,6 @@
 """One recorder per DB, a session start that follows the clock, and exec."""
 
+import signal
 import time
 import types
 
@@ -60,7 +61,16 @@ class Host:
         if self.ntp_set:
             self.off = 0.0
 
-    def record(self, path, seconds, *, kernel_log=None, cut=False, config=None):
+    def record(
+        self,
+        path,
+        seconds,
+        *,
+        kernel_log=None,
+        cut=False,
+        config=None,
+        setup=lambda ctx: None,
+    ):
         end = self.now + seconds
 
         def sleep(s):
@@ -77,7 +87,7 @@ class Host:
             return types.SimpleNamespace(
                 name="fake",
                 run=run,
-                setup=lambda ctx: None,
+                setup=setup,
                 last_snapshot=None,
                 **attrs,
             )
@@ -186,6 +196,26 @@ def test_short_recordings_keep_the_retention(tmp_path, monkeypatch):
     with Storage(db, read_only=True) as store:
         first, last = store.time_bounds("sys_samples")
     assert last - first < 2 * HOUR
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+def test_a_stop_while_the_recording_starts_is_no_power_cut(
+    tmp_path, monkeypatch, signum
+):
+    def killed(*_):
+        raise PowerCut
+
+    host, db = Host(monkeypatch), str(tmp_path / "d.db")
+    before = signal.signal(signum, killed)
+    try:
+        host.boot()
+        host.record(db, HOUR, setup=lambda ctx: signal.raise_signal(signum))
+        assert signal.getsignal(signum) is killed
+    finally:
+        signal.signal(signum, before)
+    host.boot()
+    host.record(db, HOUR)
+    assert _diagnose(db, "UNCLEAN-SHUTDOWN-01").findings == []
 
 
 def test_a_second_recorder_on_the_same_db_does_not_start(tmp_path, caplog):
