@@ -4,7 +4,7 @@ Conclusion-first host-resource diagnosis: ``procdiag record`` collects
 metrics, ``procdiag check`` runs all rules and prints the root cause and
 next steps.  ``procdiag quick`` runs snapshot, a short record and check in
 one go for a first-time user.  The remaining commands support that core
-workflow (status, export, explain, prune) or system integration (service, mcp).
+workflow (status, usage, export, explain, prune) or system integration (service, mcp).
 
 Design mirrors netdiag's ``cli.py`` where possible:
 
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .config import ProcdiagConfig
     from .core import Diagnosis
     from .report import ChartData
+    from .storage import Storage
 
 # ---------------------------------------------------------------------------
 # Shared command helpers
@@ -401,6 +402,19 @@ def _parse_period(
     return start, end
 
 
+def _nothing_recorded(store: Storage) -> str:
+    """Why the chosen period has no data, and when the recording was made."""
+    from .core.util import local_minute
+
+    recorded = store.system_bounds()
+    where = (
+        f"記録があるのは {local_minute(recorded[0])} 〜 {local_minute(recorded[1])} です。"
+        if recorded
+        else "DB に記録がありません。"
+    )
+    return f"指定した期間に記録がありません。{where}"
+
+
 def _diagnose(
     cfg: ProcdiagConfig,
     db: str,
@@ -423,7 +437,6 @@ def _diagnose(
     """
     from .compare import period_notes
     from .core import Diagnosis, Window
-    from .core.util import local_minute
     from .diagnosis import Engine
     from .report import build_charts
     from .storage import Storage
@@ -436,16 +449,10 @@ def _diagnose(
         if chosen:
             bounds = store.system_bounds(since, before=until)
             if bounds is None:
-                recorded = store.system_bounds()
-                where = (
-                    f"記録があるのは {local_minute(recorded[0])} 〜"
-                    f" {local_minute(recorded[1])} です。"
-                    if recorded
-                    else "DB に記録がありません。"
-                )
-                click.echo(f"エラー: 指定した期間に記録がありません。{where}", err=True)
+                reason = _nothing_recorded(store)
+                click.echo(f"エラー: {reason}", err=True)
                 empty = Diagnosis(findings=[], healthy=False, no_data=True)
-                empty.quality.notes.append(f"指定した期間に記録がありません。{where}")
+                empty.quality.notes.append(reason)
                 return empty, None, store.meta().get("hostname")
             window = Window(*bounds)
         diag = Engine(cfg, verbose=verbose).run(
@@ -1224,6 +1231,71 @@ def status(db_path: Optional[str], config_path: Optional[str], fmt: str) -> None
 
 
 # ---------------------------------------------------------------------------
+# usage
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@_db_option("対象の DB ファイル (既定: config の db_path)。")
+@_config_option()
+@click.option(
+    "--since",
+    default=None,
+    help="期間の始まり (例: '2026-10-28 14:00')。省略すると期間の終わりの 24 時間前。",
+)
+@click.option(
+    "--until",
+    default=None,
+    help="期間の終わり。この時刻ちょうどの記録は含まない。省略すると記録の終わり。",
+)
+@click.option(
+    "--top",
+    "-n",
+    type=click.IntRange(min=1),
+    default=5,
+    show_default=True,
+    help="CPU・メモリ・ディスクのそれぞれに出すプログラムの数。",
+)
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["text", "json"]),
+    default="text",
+    help="出力フォーマット。",
+)
+def usage(
+    db_path: Optional[str],
+    config_path: Optional[str],
+    since: Optional[str],
+    until: Optional[str],
+    top: int,
+    fmt: str,
+) -> None:
+    """いつ忙しかったか、何が CPU・メモリ・ディスクを使っていたかを表示します。
+
+    記録をもとに、時間帯ごとのホストの様子と、使った量の多いプログラムを出します。
+    診断はしません (原因と対処は procdiag check)。既定の期間は、記録のある最後の
+    24 時間です。時刻はオフセットなしならこのホストのローカルタイムです。
+
+    終了コード: 0=表示した / 3=期間に記録がない / 4=前提条件エラー
+    """
+    from .storage import Storage
+    from .usage import collect_usage, render_json, render_text
+
+    start, end = _parse_period(since, until)
+    _cfg, resolved_db = _ensure_db_and_config(config_path, db_path)
+    with _db_guard(resolved_db), Storage(resolved_db, read_only=True) as store:
+        found = collect_usage(store, start, end, top)
+        if found is None:
+            click.echo(f"エラー: {_nothing_recorded(store)}", err=True)
+            sys.exit(_EXIT_NO_DATA)
+    if fmt == "json":
+        _echo_json(render_json(found))
+    else:
+        click.echo(render_text(found))
+
+
+# ---------------------------------------------------------------------------
 # bundle
 # ---------------------------------------------------------------------------
 
@@ -1665,7 +1737,7 @@ def mcp(db_path: Optional[str], config_path: Optional[str]) -> None:
     """AI エージェントがこのホストの状態と診断を調べるための MCP サーバーです。
 
     MCP クライアント (Claude Code など) が起動し、標準入出力でやり取りします。
-    使えるのは読み取り専用の snapshot・check・compare・status・doctor・explain です。
+    使えるのは読み取り専用の snapshot・check・usage・compare・status・doctor・explain です。
 
     相対パスは、サーバーを起動したフォルダからの位置です。
     """
