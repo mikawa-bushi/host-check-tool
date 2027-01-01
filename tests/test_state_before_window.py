@@ -267,3 +267,49 @@ class TestFailedUnit:
 
         assert [f["subject"] for f in data["findings"]] == [other]
         assert data["unjudged_rules"] == []
+
+
+class TestPowerLostForDays:
+    """The host lost power, and was off for longer than the raw samples are kept."""
+
+    @staticmethod
+    def _after_power_loss(directory, *, up, stopped=None):
+        """10 hours of recording, 60 hours off, then *up* hours; raw rows of 48 h."""
+        now = time.time()
+        back = now - up * _HOUR
+        lost = back - 60 * _HOUR
+        store = make_db(directory)
+        for first, last in ((lost - 10 * _HOUR, lost), (back, now)):
+            add_sys_baseline(store, hours=(last - first) / _HOUR, start_ts=first)
+        store.conn.executemany(
+            "INSERT INTO sessions (started_ts, boot_time, last_alive_ts, stopped_ts)"
+            " VALUES (?, ?, ?, ?)",
+            [
+                (lost - 10 * _HOUR - 0.3, lost - 11 * _HOUR, lost, stopped and lost),
+                (back - 0.3, back - 40, now, None),
+            ],
+        )
+        store.conn.execute("DELETE FROM sys_samples WHERE ts < ?", (now - 48 * _HOUR,))
+        store.conn.commit()
+        path = store.path
+        store.close()
+        return path
+
+    def test_check_reports_the_restart_its_window_begins_with(self, tmp_path):
+        db = self._after_power_loss(tmp_path, up=5)
+
+        code, data = _check(db, "UNCLEAN-SHUTDOWN-01")
+
+        (f,) = data["findings"]
+        assert (code, f["subject"], f["severity"]) == (1, "host", "warning")
+        assert f["evidence"]["count"] == 1
+
+    def test_a_clean_stop_is_not_reported(self, tmp_path):
+        db = self._after_power_loss(tmp_path, up=5, stopped=True)
+
+        assert _check(db, "UNCLEAN-SHUTDOWN-01")[1]["findings"] == []
+
+    def test_a_restart_hours_before_the_window_is_not_reported(self, tmp_path):
+        db = self._after_power_loss(tmp_path, up=60)
+
+        assert _check(db, "UNCLEAN-SHUTDOWN-01")[1]["findings"] == []
