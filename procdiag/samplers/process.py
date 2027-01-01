@@ -171,7 +171,7 @@ def _read_rss_file(status: str) -> Optional[int]:
     """
     with suppress(OSError, ValueError):
         with open(status, "rb", buffering=0) as f:
-            _, found, rest = f.read(4096).partition(b"\nRssFile:")
+            _, found, rest = f.read().partition(b"\nRssFile:")
         if found:
             return int(rest.split(None, 1)[0]) * 1024
     return None
