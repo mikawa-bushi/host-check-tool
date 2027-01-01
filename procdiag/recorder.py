@@ -33,9 +33,10 @@ import socket
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
 from . import service, spikes
 from .config import ProcdiagConfig
@@ -372,10 +373,7 @@ class Recorder:
             if note.key in self._noted:
                 continue
             self._noted.add(note.key)
-            try:
-                self._storage.record_event("sampler_failed", note.text)
-            except sqlite3.Error as exc:
-                logger.error("サンプラーの失敗を記録 DB に書き込めません: %s", exc)
+            self._record_event("sampler_failed", note.text)
 
     def _keep_unobserved(self) -> None:
         """Keep in the DB what this session cannot observe, once per capability.
@@ -469,6 +467,8 @@ class Recorder:
             if decision is not None:
                 try:
                     self._handle_spike(decision, snap)
+                except sqlite3.Error as exc:
+                    self._say_kept(exc)
                 except Exception:
                     logger.exception("スパイク処理例外")
 
@@ -476,7 +476,7 @@ class Recorder:
         if self._selfmeter is not None:
             throttle_result = self._selfmeter.update(self._clock())
             if throttle_result is not None:
-                self._storage.record_event(throttle_result, "selfmeter自動減速")
+                self._record_event(throttle_result, "selfmeter自動減速")
 
     def _job_dir_scan(self) -> None:
         """Tier-3 dir job: start a watch-dir walk unless one is still running.
@@ -641,16 +641,27 @@ class Recorder:
         )
         self._keep_failure_notes("disk")
 
+    def _say_kept(self, exc: sqlite3.Error) -> None:
+        """Say why the DB cannot be written; what was to be written is kept."""
+        logger.error(
+            "記録 DB に書き込めません (%s): %s。書けるようになるまで記録をメモリに残します",
+            self._storage.path,
+            exc,
+        )
+
+    def _record_event(self, kind: str, detail: str) -> None:
+        """Record an ops_event; one the DB does not take goes in with a later flush."""
+        try:
+            self._storage.record_event(kind, detail)
+        except sqlite3.Error as exc:
+            self._say_kept(exc)
+
     def _flush(self, reason: str) -> bool:
         """Write the buffered rows; on failure say why and keep them buffered."""
         try:
             self._storage.flush(reason=reason)
         except sqlite3.Error as exc:
-            logger.error(
-                "記録 DB に書き込めません (%s): %s。書けるようになるまで記録をメモリに残します",
-                self._storage.path,
-                exc,
-            )
+            self._say_kept(exc)
             return False
         except Exception:
             # Not SQLite's: still no reason to end the session unclosed.
@@ -659,6 +670,18 @@ class Recorder:
             )
             return False
         return True
+
+    @contextmanager
+    def _upkeep(self, what: str) -> Iterator[None]:
+        """Keep recording when *what* fails; a later run catches up on it."""
+        try:
+            yield
+        except sqlite3.Error as exc:
+            logger.error(
+                "%sができませんでした (記録 DB: %s): %s", what, self._storage.path, exc
+            )
+        except Exception:
+            logger.exception("%sで想定外の例外", what)
 
     def _follow_clock(self, session_id: int) -> None:
         """Correct the session's start when the wall clock was set since.
@@ -682,29 +705,26 @@ class Recorder:
         next flush succeed.
         """
         if self._flush("interval"):
-            self._storage.rollup_incremental()
+            with self._upkeep("1 分集計"):
+                self._storage.rollup_incremental()
             if self._session_id is not None:
                 # Heartbeat: after a power cut this is when the host went down.
-                try:
+                with self._upkeep("セッションの生存記録"):
                     self._follow_clock(self._session_id)
                     self._storage.touch_session(self._session_id)
-                except Exception:
-                    logger.exception("セッション生存記録の例外")
 
         now_mono = self._clock()
         if now_mono - self._last_retention_mono >= self._retention_interval:
             self._last_retention_mono = now_mono
-            try:
+            with self._upkeep("保持期間を過ぎた記録の削除"):
                 self._storage.retention(
                     self._config.retention.raw,
                     self._config.retention.rollup,
                 )
-            except Exception:
-                logger.exception("保持ポリシー実行例外")
 
             # DB size guard — run immediately after retention so freed pages
             # are already gone before we compute the size.
-            try:
+            with self._upkeep("DB サイズの確認"):
                 ret = self._config.retention
                 self._storage.enforce_size_budget(
                     max_bytes=(
@@ -714,8 +734,6 @@ class Recorder:
                     ),
                     min_free_bytes=int(ret.min_free_disk_mb * MiB),
                 )
-            except Exception:
-                logger.exception("DBサイズガード実行例外")
 
     def _job_pss_precheck(self) -> None:
         """PSS pre-check job: update pss_targets on the process sampler.
@@ -749,7 +767,7 @@ class Recorder:
         new_targets = set(ranked)
         if new_targets != set(sampler.pss_targets):
             labels = [f"proc_id={pid} name={self._proc_label(pid)}" for pid in ranked]
-            self._storage.record_event(
+            self._record_event(
                 "pss_scrutiny", "; ".join(labels) if labels else "(なし)"
             )
 
@@ -779,7 +797,7 @@ class Recorder:
         # The leading "<delay>s" token is parsed back by
         # engine._parse_gap_delay_seconds to compute ObservationQuality.gap_seconds.
         detail = f"{delay:.1f}s ジョブ{job_name}"
-        self._storage.record_event("gap", detail)
+        self._record_event("gap", detail)
 
     # ------------------------------------------------------------------
     # Main entry point
@@ -884,10 +902,7 @@ class Recorder:
             logger.exception("セッション開始記録の例外")
         notice = self._config.budget.throttle_notice()
         if notice:
-            try:
-                self._storage.record_event("config_adjusted", notice)
-            except sqlite3.Error as exc:
-                logger.error("設定の調整を記録 DB に書き込めません: %s", exc)
+            self._record_event("config_adjusted", notice)
 
     def _setup_samplers(self) -> None:
         for name, sampler in self._samplers.items():
@@ -989,10 +1004,8 @@ class Recorder:
             # manual stop — is lost from the rollup tables that trend/leak
             # rules read.  rollup_incremental is watermark-based and
             # idempotent, so it is safe on the stop path.
-            try:
+            with self._upkeep("1 分集計"):
                 self._storage.rollup_incremental()
-            except Exception:
-                logger.exception("シャットダウン例外")
         try:
             self._storage.record_event("stopped", "正常終了")
             if self._session_id is not None:
