@@ -301,4 +301,6 @@ class TestWhatIsSaidWhenItIsTooShort:
     def test_the_reasoning_in_json_promises_nothing_either(self, tmp_path):
         db = _recording(tmp_path, [(0, 9, 8.0, False)])
         period = ("--since", "2026-11-02 10:00", "--until", "2026-11-02 10:30")
-        assert not [step for step in _report(db, *period)["reasoning"] if "あと" in step]
+        assert not [
+            step for step in _report(db, *period)["reasoning"] if "あと" in step
+        ]
