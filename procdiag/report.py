@@ -60,6 +60,7 @@ from procdiag.core import (
     Window,
     configure_rule,
 )
+from procdiag.core.result import CHOSEN_PERIOD, RAW_PERIOD
 from procdiag.core.util import (
     dumps_json,
     humanize_bytes,
@@ -364,10 +365,19 @@ def _coverage_summary(diag: Diagnosis) -> str | None:
     else:
         parts = [f"評価範囲: {total} ルールを評価"]
     if n_skip:
-        longest = max(r.remaining_hours for r in diag.skipped_rules if r.part is None)
+        waits = [
+            r.remaining_hours
+            for r in diag.skipped_rules
+            if r.part is None and r.within is None
+        ]
         parts.append(
             f"観測時間不足で未評価 {n_skip} 件"
-            f" (全ルールを評価するには、あと少なくとも {longest:.1f} 時間の記録が必要です)"
+            + (
+                f" (全ルールを評価するには、あと少なくとも {max(waits):.1f} 時間の"
+                "記録が必要です)"
+                if len(waits) == n_skip
+                else ""
+            )
         )
     blind = _uncovered(diag, blind=True)
     if n_unc - len(blind):
@@ -378,10 +388,14 @@ def _coverage_summary(diag: Diagnosis) -> str | None:
         )
         parts.append(f"記録時に {lacked} を観測できず未評価 {len(blind)} 件")
     if pending:
-        longest = max(r.remaining_hours for r in pending)
+        waits = [r.remaining_hours for r in pending if r.within is None]
         parts.append(
             f"一部が未判定 {len({r.rule_id for r in pending})} 件"
-            f" (あと最長 {longest:.1f} 時間の記録で判定できます)"
+            + (
+                f" (あと最長 {max(waits):.1f} 時間の記録で判定できます)"
+                if len(waits) == len(pending)
+                else ""
+            )
         )
     if diag.unjudged_parts:
         parts.append(
@@ -390,7 +404,26 @@ def _coverage_summary(diag: Diagnosis) -> str | None:
         )
     if n_err:
         parts.append(f"実行エラー {n_err} 件: {', '.join(diag.errored_rules)}")
-    return " / ".join(parts)
+    return " / ".join(parts) + _short_period_advice(diag)
+
+
+def _short_period_advice(diag: Diagnosis) -> str:
+    """What to do about the rules that recording on may never let judge."""
+    periods = {r.within for r in diag.skipped_rules if r.within is not None}
+    if not periods:
+        return ""
+    if CHOSEN_PERIOD in periods:
+        return "。選んだ期間が短いため、--since / --until を広げるか外してください"
+    ways = []
+    if periods - {RAW_PERIOD}:
+        ways.append("--since でもっと前からの期間を選ぶ")
+    if RAW_PERIOD in periods:
+        ways.append("config の retention.raw を延ばして記録する")
+    return (
+        "。1 日に短い時間しか記録しないなどで必要な時間に届かないときは、"
+        + "か、".join(ways)
+        + "と判定できます"
+    )
 
 
 def _uncovered(diag: Diagnosis, *, blind: bool) -> List[UncoveredRule]:
@@ -425,11 +458,9 @@ def _skipped_items(rules: List[SkippedRule]) -> List[Tuple[float, str, str]]:
     for (rule_id, part), group in groups.items():
         wait = max(r.remaining_hours for r in group)
         if part is None:
-            detail = f"あと {wait:.1f}h"
+            detail = group[0].wait
         else:
-            where = "、".join(
-                f"{r.subject} あと {r.remaining_hours:.1f}h" for r in group
-            )
+            where = "、".join(f"{r.subject} {r.wait}" for r in group)
             detail = f"{part}: {where}"
         items.append((wait, rule_id, detail))
     return items
@@ -1103,7 +1134,9 @@ def _coverage_html(diag: Diagnosis) -> str:
     if diag.skipped_rules:
         rows = "".join(
             f"<tr><td>{_esc(r.rule_id)}</td><td>{_esc(_skipped_what(r))}</td>"
-            f"<td>{r.required_hours:.1f} 時間</td><td>あと {r.remaining_hours:.1f} 時間</td></tr>"
+            f"<td>{r.required_hours:.1f} 時間</td><td>"
+            + (r.wait if r.within else f"あと {r.remaining_hours:.1f} 時間")
+            + "</td></tr>"
             for r in _skipped_by_wait(diag)
         )
         html += (
@@ -1350,7 +1383,7 @@ def _unevaluated_items(side: Side) -> List[Tuple[str, str]]:
 
 
 _BLOCKED_ADVICE = {
-    Why.TOO_SHORT: "記録時間が足りないものは、記録を続けてから比べ直してください。",
+    Why.TOO_SHORT: "記録時間が足りないものは、{longer}比べ直してください。",
     Why.PAIRED_BY_NAME: (
         "名前だけで突き合わせたものは、記録を続けても判定できません。"
         "行に示した両方の値から判断してください。"
@@ -1362,12 +1395,17 @@ _ROW_REASONS = "理由を行ごとに示しています。"
 def _blocked_conclusion(cmp: Comparison) -> str:
     """Why exit code 3, and for each reason whether recording longer helps."""
     blocked = cmp.blocked_rows
+    longer = "修正後の期間を長くして" if cmp.after_is_over else "記録を続けてから"
     if not blocked:
         hours = cmp.hours_to_judge
         wait = f"あと少なくとも {hours:.1f} 時間、" if hours is not None else ""
-        return f"判定できません。{wait}記録を続けてから比べ直してください。"
+        return f"判定できません。{wait}{longer}比べ直してください。"
     reasons = dict.fromkeys(r.why for r in blocked)
-    advice = [_BLOCKED_ADVICE[w] for w in reasons if w in _BLOCKED_ADVICE]
+    advice = [
+        _BLOCKED_ADVICE[w].format(longer=longer)
+        for w in reasons
+        if w in _BLOCKED_ADVICE
+    ]
     if any(w not in _BLOCKED_ADVICE for w in reasons):
         advice.append(f"それ以外は、{_ROW_REASONS}" if advice else _ROW_REASONS)
     return "判定できない検出があります。" + "".join(advice)

@@ -219,7 +219,7 @@ _since_option = click.option(
     "--since",
     default=None,
     help="診断する期間の始まり (例: '2026-10-28 09:00')。"
-    "省略すると生データの残っている範囲を診断する。",
+    "省略すると生データの残っている範囲を診断する (足りないルールはその前の記録も使う)。",
 )
 _until_option = click.option(
     "--until",

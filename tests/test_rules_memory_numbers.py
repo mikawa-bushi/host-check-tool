@@ -1480,7 +1480,7 @@ class TestMemPressureTypicalDayIsWhatMostDaysObserve:
         assert f.evidence["typical_day_hours"] == 16.0
         store.close()
 
-    def test_days_that_are_all_too_short_to_be_judged_without_pressure_show_a_whole_day(
+    def test_the_typical_day_of_a_pc_used_four_hours_a_day_is_four_hours(
         self, tmp_path, local_tz
     ):
         local_tz("JST-9")
@@ -1491,7 +1491,8 @@ class TestMemPressureTypicalDayIsWhatMostDaysObserve:
 
         assert f.evidence["n_total_days"] == 7
         assert f.evidence["recurrence_fraction"] == 1.0
-        assert f.evidence["typical_day_hours"] == 24.0
+        assert f.evidence["typical_day_hours"] == 4.0
+        assert "観測が 3 時間以上ある日" in f.proposal
         store.close()
 
     def test_the_basis_says_how_the_typical_day_was_chosen(self, tmp_path, local_tz):

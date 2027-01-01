@@ -152,6 +152,11 @@ class ObservationQuality:
         }
 
 
+# ``SkippedRule.within`` of a period the user chose, and of the raw samples.
+CHOSEN_PERIOD = "選んだ期間"
+RAW_PERIOD = "生データの残る期間"
+
+
 @dataclass
 class SkippedRule:
     """A selected rule, or a part of one, that the recording is too short to judge.
@@ -160,6 +165,11 @@ class SkippedRule:
     and judged what the recording supports, but left *part* (a forecast that
     needs more hours of one mount, say) unjudged for ``subject``, so the host
     is not yet cleared of what that part looks for.
+
+    ``within`` names the period that has to hold ``required_hours`` when
+    recording on may never get there: one the user chose that is over, or one
+    whose oldest hours drop out as new ones are recorded.  ``remaining_hours`` is
+    then what is missing now, not how long to wait.
     """
 
     rule_id: str
@@ -168,6 +178,17 @@ class SkippedRule:
     remaining_hours: float  # how much longer to record before it can run
     part: Optional[str] = None  # what the rule left unjudged; None for all of it
     subject: Optional[str] = None  # what *part* is unjudged for (a mount point)
+    within: Optional[str] = None  # the period that is too short; None: wait for it
+
+    @property
+    def wait(self) -> str:
+        """How long to record, or which period is too short if that may not help."""
+        if self.within is None:
+            return f"あと {self.remaining_hours:.1f}h"
+        recorded = max(self.required_hours - self.remaining_hours, 0.0)
+        return (
+            f"{self.within}に {self.required_hours:.1f}h 必要、記録は {recorded:.1f}h"
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a plain-dict representation."""
@@ -178,6 +199,7 @@ class SkippedRule:
             "remaining_hours": self.remaining_hours,
             "part": self.part,
             "subject": self.subject,
+            "within": self.within,
         }
 
 

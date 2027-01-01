@@ -220,7 +220,7 @@ class TestPeriodLength:
         assert waits and all(w >= 0.1 for w in waits)
         screen = _check(db, *args, "--no-color").output
         assert "あと 0.0h" not in screen and "あと 0.0 時間" not in screen
-        assert "MEM-LEAK-01 (あと 0.1h)" in screen
+        assert "MEM-LEAK-01 (選んだ期間に 6.0h 必要、記録は 5.9h)" in screen
 
 
 def test_an_empty_db_has_no_window(tmp_path):
