@@ -127,7 +127,8 @@ def _lock_recording(db_path: Path) -> Optional[int]:
     when the folder or filesystem cannot lock: recording matters more.
     """
     try:
-        fd = os.open(f"{db_path}.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        lock = f"{os.path.realpath(db_path)}.lock"  # one file for every spelling
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError:
         return None
     try:
