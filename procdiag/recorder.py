@@ -43,7 +43,7 @@ from .core.result import Capability
 from .core.sampler import Note, RunContext, SampleBatch, Sampler
 from .core.util import MiB
 from .scheduler import TierScheduler
-from .storage import TABLE_COLUMNS, Storage
+from .storage import TABLE_COLUMNS, FileLoss, Storage
 
 try:
     from . import __version__ as _VERSION
@@ -75,6 +75,23 @@ _WALK_STUCK_SLACK_SEC = 30.0
 # TimeoutStopSec systemd kills the recorder with its session open.  Everything
 # recorded is written before the wait, so only what is not finished is lost.
 _STOP_WAIT_MAX_SEC = service.TIMEOUT_STOP_SEC / 3
+
+_LOSS_MESSAGES = {
+    FileLoss.MOVED: (
+        "記録中に、記録 DB のファイルが別の名前に移されました (%s)。記録を止めます。"
+        "ここまでの記録は、移した先のファイルに入ります"
+    ),
+    FileLoss.DELETED: (
+        "記録中に、記録 DB のファイルが消されたか、別のディスクへ移されたか、"
+        "別のファイルに置き換えられました (%s)。"
+        "このまま続けても記録が残らないので、記録を止めます"
+    ),
+    FileLoss.EMPTIED: (
+        "記録中に、記録 DB のファイルの中身が空にされました (%s)。"
+        "それまでの記録は失われ、このまま続けても読める DB にならないので、記録を止めます。"
+        "このファイルを消してから記録し直してください"
+    ),
+}
 
 # A change of the kernel's boot time that counts as the wall clock being set (it
 # has a resolution of 1 s, and small corrections do not matter to the sessions).
@@ -222,6 +239,7 @@ class Recorder:
         # Capability -> id of the ``unobserved`` event kept for it (None: not written).
         self._unobserved_kept: dict[Capability, Optional[int]] = {}
         self._ran = False
+        self._file_loss: Optional[FileLoss] = None
         self._dir_walk: Optional[_DirWalk] = None
         # The reads of the event samplers that are running, by sampler name.
         self._event_reads: dict[str, _EventRead] = {}
@@ -423,8 +441,17 @@ class Recorder:
     # Scheduled job callables
     # ------------------------------------------------------------------
 
+    def _check_db_file(self) -> None:
+        """Stop when the DB file is gone: every further row would be lost unseen."""
+        if self._file_loss is None:
+            self._file_loss = self._storage.file_loss()
+            if self._file_loss is not None:
+                logger.error(_LOSS_MESSAGES[self._file_loss], self._storage.path)
+                self._stop.set()
+
     def _job_system(self) -> None:
         """Tier-1 job: sample system, check trigger, update selfmeter."""
+        self._check_db_file()
         self._take_dir_walk()
         self._take_event_reads()
         sampler = self._samplers.get("system")
@@ -762,9 +789,10 @@ class Recorder:
         """Run the record loop.
 
         Returns 0 on normal exit, 1 when another recorder writes to the DB, when
-        it cannot be written at start or when the rows buffered at stop could not be written.  Raises RuntimeError
-        when called a second time: the first run ended its session and closed
-        the DB it opened.
+        it cannot be written at start, when its file is deleted, moved, replaced
+        or emptied on the way or when the rows buffered at stop could not be
+        written.  Raises RuntimeError when called a second time: the first run
+        ended its session and closed the DB it opened.
         """
         if self._ran:
             raise RuntimeError(
@@ -830,13 +858,19 @@ class Recorder:
         except Exception:
             logger.exception("スケジューラループ例外")
 
-        saved = self._shut_down()
+        self._check_db_file()
+        if self._file_loss is FileLoss.EMPTIED:
+            saved = False
+            if self._owns_storage:
+                self._storage.close()
+        else:
+            saved = self._shut_down()
 
         # A caller that keeps running (procdiag quick diagnoses next) must get
         # Ctrl-C back as KeyboardInterrupt instead of a no-op stop request.
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
-        return 0 if saved else 1
+        return 0 if saved and self._file_loss is None else 1
 
     def _open_session(self) -> None:
         """Open this run's session row (UNCLEAN-SHUTDOWN-01 compares sessions)."""
