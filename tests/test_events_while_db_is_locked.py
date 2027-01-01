@@ -18,6 +18,7 @@ from test_recorder import (
     _make_samplers,
 )
 
+from procdiag.core.result import Capability
 from procdiag.recorder import Recorder
 from procdiag.storage import Storage
 
@@ -122,3 +123,45 @@ def test_a_throttle_while_the_db_is_locked_is_kept(
     assert _rows(db, "SELECT COUNT(*) FROM ops_events WHERE kind='throttle_down'") == [
         (1,)
     ]
+
+
+def test_an_event_that_can_never_be_written_does_not_hold_back_the_samples(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    db = tmp_path / "rec.db"
+    store = Storage(db)
+    store.conn.execute(
+        "CREATE TRIGGER damaged BEFORE INSERT ON spike_events"
+        " BEGIN SELECT RAISE(ABORT, 'disk image is malformed'); END"
+    )
+    recorder = Recorder(_make_config(), storage=store, samplers=_make_samplers())
+    with pytest.raises(sqlite3.Error):
+        store.record_spike(
+            trigger_type="cpu", psi_snapshot=None, top_processes="", top_cgroups=""
+        )
+    store.conn.execute("PRAGMA busy_timeout=0")
+    with _locked(db):
+        recorder._on_gap(30.0, "t1_system")
+    recorder._run_sampler("system")
+    with caplog.at_level(logging.ERROR):
+        assert recorder._flush("interval")
+    store.close()
+
+    assert _rows(db, "SELECT COUNT(*) FROM sys_samples") == [(1,)]
+    assert _rows(db, "SELECT kind FROM ops_events") == [("gap",)]
+    assert "disk image is malformed" in caplog.text
+
+
+def test_what_cannot_be_observed_is_kept_when_the_db_was_locked(tmp_path: Path):
+    db = tmp_path / "rec.db"
+    store = Storage(db)
+    store.conn.execute("PRAGMA busy_timeout=0")
+    recorder = Recorder(_make_config(), storage=store, samplers=_make_samplers())
+    recorder._ctx.lacks(Capability.PSI, "PSI が無効")
+    with _locked(db):
+        recorder._run_sampler("system")
+    recorder._flush("interval")
+    recorder._run_sampler("system")
+    store.close()
+
+    assert _rows(db, "SELECT kind FROM ops_events") == [("unobserved",)]
