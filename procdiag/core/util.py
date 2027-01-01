@@ -7,6 +7,7 @@ imports, docstrings in English, user-visible strings in Japanese.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -317,3 +318,20 @@ class CounterDelta:
         if prev is None:
             return None
         return {n: max(0, v - prev.get(n, 0)) for n, v in values.items()}
+
+
+def clock_synchronized() -> bool:
+    """Whether a time service keeps the wall clock right, as the kernel knows it.
+
+    The test ``timedatectl`` applies (the largest error is below 16 s), without
+    its D-Bus call: the kernel resets the error when the clock is set by hand.
+    ``False`` also when the kernel cannot be asked.
+    """
+    # struct timex begins with an int and its padding, three longs (offset,
+    # freq, maxerror); modes=0 only reads.
+    timex = (ctypes.c_long * 64)()
+    try:
+        state = ctypes.CDLL(None).adjtimex(timex)
+    except (OSError, AttributeError):
+        return False
+    return state >= 0 and timex[3] < 16_000_000

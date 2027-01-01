@@ -44,6 +44,7 @@ from typing import (
     Union,
 )
 
+from .core import util
 from .core.result import Capability, Unobserved
 from .core.util import MiB, parse_duration, storable_text
 
@@ -571,13 +572,6 @@ _CLOCK_AHEAD_SLACK_SECONDS = 300.0
 def _clock_horizon() -> float:
     """Rows stamped at or after this were written while the clock ran ahead."""
     return time.time() + _CLOCK_AHEAD_SLACK_SECONDS
-
-
-def _expiry_cutoffs(raw: str, rollup: Optional[str]) -> Tuple[float, Optional[float]]:
-    """Timestamps before which raw and rollup rows expire (``None``: keep all)."""
-    now = time.time()
-    raw_cutoff = now - parse_duration(raw)
-    return raw_cutoff, None if rollup is None else now - parse_duration(rollup)
 
 
 # Headroom on the guard's post-VACUUM size estimate (see _size_after_vacuum).
@@ -1128,9 +1122,42 @@ class Storage:
         the first delete, so a bad duration deletes nothing.
         Returns ``{"raw_deleted": n, "rollup_deleted": m}``.
         """
-        cutoffs = _expiry_cutoffs(raw, rollup)
+        cutoffs = self._expiry_cutoffs(raw, rollup)
         with self.conn:
             return self._delete_expired(*cutoffs)
+
+    def _expiry_cutoff(self, keep: str) -> float:
+        """The timestamp before which rows kept for *keep* expire.
+
+        By the wall clock only when it is known to be right.  A clock that runs
+        ahead (an RTC in local time or without a battery, before NTP answers)
+        makes every row look old, and so does a host that was switched off for
+        long.  Until they can be told apart the recorded minutes count: no more
+        of them can have been recorded than have passed.
+        """
+        # Asked first: a clock set right in between must not vouch for the
+        # time read before.
+        synchronized = util.clock_synchronized()
+        now = time.time()
+        seconds = parse_duration(keep)
+        if synchronized:
+            return now - seconds
+        row = self.conn.execute(
+            "SELECT CAST(ts / 60 AS INTEGER) * 60.0 AS minute FROM sys_samples"
+            " WHERE ts <= :now"
+            " UNION SELECT ts_min FROM sys_rollup_1m WHERE ts_min <= :now"
+            " ORDER BY minute DESC LIMIT 1 OFFSET :minutes",
+            {"now": now, "minutes": math.ceil(seconds / 60)},
+        ).fetchone()
+        return -math.inf if row is None else min(row["minute"], now - seconds)
+
+    def _expiry_cutoffs(
+        self, raw: str, rollup: Optional[str]
+    ) -> Tuple[float, Optional[float]]:
+        """The cutoffs of raw and rollup rows (``None``: keep all)."""
+        return self._expiry_cutoff(raw), (
+            None if rollup is None else self._expiry_cutoff(rollup)
+        )
 
     def _delete_expired(
         self, raw_cutoff: float, rollup_cutoff: Optional[float]
@@ -1397,7 +1424,7 @@ class Storage:
                 if goal(sizes[-1]):
                     break
                 self.conn.execute(f"SAVEPOINT guard_{i}")
-                self._delete_expired(*_expiry_cutoffs(raw_arg, rollup_arg))
+                self._delete_expired(*self._expiry_cutoffs(raw_arg, rollup_arg))
                 applied.append(step_name)
                 sizes.append(self._size_after_vacuum())
             keep = len(applied)

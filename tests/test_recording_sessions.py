@@ -1,5 +1,6 @@
 """One recorder per DB, a session start that follows the clock, and exec."""
 
+import signal
 import time
 import types
 
@@ -9,6 +10,7 @@ import pytest
 import procdiag.recorder as recorder_mod
 import procdiag.storage as storage_mod
 from procdiag.config import ProcdiagConfig, RetentionConfig
+from procdiag.core import util
 from procdiag.core.result import Capability
 from procdiag.core.sampler import RunContext, SampleBatch
 from procdiag.diagnosis.engine import Engine
@@ -33,17 +35,27 @@ class Host:
             ahead,
             0.0,
         )
+        self.suspended, self.suspends = 0.0, {}
         fake = types.SimpleNamespace(
             time=lambda: self.now + self.off,
             monotonic=lambda: self.up,
+            CLOCK_BOOTTIME=time.CLOCK_BOOTTIME,
+            clock_gettime=lambda _: self.up + self.suspended,
             localtime=time.localtime,
             strftime=time.strftime,
         )
         monkeypatch.setattr(storage_mod, "time", fake)
         monkeypatch.setattr(recorder_mod, "time", fake)
         monkeypatch.setattr(
-            psutil, "boot_time", lambda: float(int(self.now + self.off - self.up))
+            psutil,
+            "boot_time",
+            lambda: float(int(self.now + self.off - self.up - self.suspended)),
         )
+        monkeypatch.setattr(util, "clock_synchronized", lambda: self.ntp_set)
+
+    @property
+    def ntp_set(self):
+        return self.up > 160.0
 
     def boot(self):
         self.up, self.off = 40.0, self.ahead
@@ -51,16 +63,30 @@ class Host:
     def sleep(self, seconds):
         self.now += max(seconds, 0.01)
         self.up += max(seconds, 0.01)
-        if self.up > 160.0:
+        for at in [at for at in self.suspends if self.up >= at]:
+            self.now += self.suspends[at]
+            self.suspended += self.suspends.pop(at)
+        if self.ntp_set:
             self.off = 0.0
 
-    def record(self, path, seconds, *, kernel_log=None, cut=False, config=None):
-        end = self.now + seconds
+    def record(
+        self,
+        path,
+        seconds,
+        *,
+        kernel_log=None,
+        cut=False,
+        config=None,
+        setup=lambda ctx: None,
+    ):
+        end, last = self.now + seconds, self.up + seconds + 60.0
 
         def sleep(s):
             self.sleep(s)
             if cut and self.now > end:
                 raise PowerCut
+            if self.up > last:
+                pytest.fail("the recording did not stop after its duration")
 
         def system(ctx):
             row = {**dict.fromkeys(TABLE_COLUMNS["sys_samples"], 0)}
@@ -71,7 +97,7 @@ class Host:
             return types.SimpleNamespace(
                 name="fake",
                 run=run,
-                setup=lambda ctx: None,
+                setup=setup,
                 last_snapshot=None,
                 **attrs,
             )
@@ -182,6 +208,40 @@ def test_short_recordings_keep_the_retention(tmp_path, monkeypatch):
     assert last - first < 2 * HOUR
 
 
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+def test_a_stop_while_the_recording_starts_is_no_power_cut(
+    tmp_path, monkeypatch, signum
+):
+    def killed(*_):
+        raise PowerCut
+
+    host, db = Host(monkeypatch), str(tmp_path / "d.db")
+    before = signal.signal(signum, killed)
+    try:
+        host.boot()
+        host.record(db, HOUR, setup=lambda ctx: signal.raise_signal(signum))
+        assert signal.getsignal(signum) is killed
+    finally:
+        signal.signal(signum, before)
+    host.boot()
+    host.record(db, HOUR)
+    assert _diagnose(db, "UNCLEAN-SHUTDOWN-01").findings == []
+
+
+@pytest.mark.parametrize("seconds", [30, 240, 290, 310, 1200])
+def test_a_suspend_counts_as_time_not_recorded(tmp_path, monkeypatch, seconds):
+    host, db = Host(monkeypatch), str(tmp_path / "d.db")
+    host.boot()
+    host.suspends = {600.0: seconds, 1500.0: seconds}
+    host.record(db, HOUR)
+    with Storage(db, read_only=True) as store:
+        quality = Engine(ProcdiagConfig()).run(store).quality
+    # A hole next to 1-minute rows is known to the minute.
+    assert quality.gap_seconds == pytest.approx(
+        2 * seconds, abs=3 if seconds < 300 else 120
+    )
+
+
 def test_a_second_recorder_on_the_same_db_does_not_start(tmp_path, caplog):
     db = str(tmp_path / "d.db")
     results = []
@@ -196,6 +256,30 @@ def test_a_second_recorder_on_the_same_db_does_not_start(tmp_path, caplog):
     with Storage(db, read_only=True) as store:
         assert len(store.sessions()) == 1
     assert recorder().run() == 0
+
+
+@pytest.mark.parametrize("link_a_folder", [False, True])
+def test_a_second_recorder_through_a_symlink_does_not_start(
+    tmp_path, caplog, link_a_folder
+):
+    (tmp_path / "data").mkdir()
+    db = tmp_path / "data" / "d.db"
+    if link_a_folder:
+        (tmp_path / "link").symlink_to(tmp_path / "data")
+        linked = tmp_path / "link" / "d.db"
+    else:
+        linked = tmp_path / "link.db"
+        linked.symlink_to(db)
+    results = []
+
+    def recorder(path, **kwargs):
+        config = ProcdiagConfig(db_path=str(path))
+        return Recorder(config, samplers={}, duration=0.05, **kwargs)
+
+    first = recorder(linked, on_start=lambda: results.append(recorder(db).run()))
+    assert first.run() == 0
+    assert results == [1]
+    assert "別の procdiag が記録中" in caplog.text
 
 
 class _Proc:

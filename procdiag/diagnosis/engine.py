@@ -640,13 +640,15 @@ class Engine:
 
         # Gap total: the holes, plus the delay seconds of each gap event
         # ("<delay>s ジョブ<name>") that is not one of them.  A job late after
-        # a suspend reports the hole it ends, which is counted already.
-        gap_rows = events("gap")
-        gap_seconds = sum(end - start for start, end in window.holes) + sum(
-            _parse_gap_delay_seconds(r["detail"])
-            for r in gap_rows
-            if not any(start < r["ts"] <= end for start, end in window.holes)
-        )
+        # a suspend reports the hole it ends, which is counted already; the
+        # 1-minute rows end that hole up to a minute before the event.
+        gap_seconds = sum(end - start for start, end in window.holes)
+        for r in events("gap"):
+            delay = _parse_gap_delay_seconds(r["detail"])
+            if not any(
+                start < r["ts"] and r["ts"] - delay < end for start, end in window.holes
+            ):
+                gap_seconds += delay
 
         # Self CPU from sys_samples — aggregated in SQL so a long recording is
         # not materialised into Python just to compute avg/max.

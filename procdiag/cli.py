@@ -1463,7 +1463,7 @@ def prune(
     quiet: bool,
 ) -> None:
     """期限切れのサンプルを削除します (保持ポリシーの手動実行)。"""
-    from .core.util import parse_duration
+    from .core.util import clock_synchronized, parse_duration
     from .storage import Storage
 
     _refuse_empty(raw=raw_retention, rollup=rollup_retention)
@@ -1487,6 +1487,12 @@ def prune(
             f"削除完了: 生サンプル {result['raw_deleted']} 件, "
             f"ロールアップ {result['rollup_deleted']} 件"
         )
+        if not clock_synchronized():
+            click.echo(
+                "この PC の時計が合っているか確かめられないため (NTP と同期していません)、"
+                "保持期間は今の時刻からではなく、記録した時間だけで数えました。"
+                "記録していなかった時間の分、古い記録が長く残ります"
+            )
 
 
 # ---------------------------------------------------------------------------

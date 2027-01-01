@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, Iterator, Optional
 
 from . import service, spikes
 from .config import ProcdiagConfig
+from .core import util
 from .core.result import Capability
 from .core.sampler import Note, RunContext, SampleBatch, Sampler
 from .core.util import MiB
@@ -109,6 +110,11 @@ def _read_boot_time() -> float:
         return 0.0
 
 
+def _read_suspended() -> float:
+    """Seconds this boot has spent suspended: the monotonic clock leaves them out."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
 class _AlreadyRecording(Exception):
     """Another recorder writes to the same DB."""
 
@@ -121,7 +127,8 @@ def _lock_recording(db_path: Path) -> Optional[int]:
     when the folder or filesystem cannot lock: recording matters more.
     """
     try:
-        fd = os.open(f"{db_path}.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        lock = f"{os.path.realpath(db_path)}.lock"  # one file for every spelling
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError:
         return None
     try:
@@ -229,7 +236,10 @@ class Recorder:
         # Internal state ----------------------------------------------------
         self._start_mono: float = 0.0
         self._last_retention_mono: float = 0.0
+        # Whether a retention of this run went by a clock known to be right.
+        self._retention_by_clock = False
         self._boot_time: float = 0.0
+        self._suspended: float = 0.0
         # sessions row of this run (None when it could not be opened).
         self._session_id: Optional[int] = None
         self._flush_interval = 60.0
@@ -446,9 +456,17 @@ class Recorder:
                 logger.error(_LOSS_MESSAGES[self._file_loss], self._storage.path)
                 self._stop.set()
 
+    def _check_suspend(self) -> None:
+        """Record a gap event for a suspend: no job is late by its own clock."""
+        suspended = _read_suspended()
+        delay, self._suspended = suspended - self._suspended, suspended
+        if delay > 3.0 * self._config.sampling.system_interval:
+            self._record_event("gap", f"{delay:.1f}s スリープ")
+
     def _job_system(self) -> None:
         """Tier-1 job: sample system, check trigger, update selfmeter."""
         self._check_db_file()
+        self._check_suspend()
         self._take_dir_walk()
         self._take_event_reads()
         sampler = self._samplers.get("system")
@@ -719,8 +737,14 @@ class Recorder:
                     self._storage.touch_session(self._session_id)
 
         now_mono = self._clock()
-        if now_mono - self._last_retention_mono >= self._retention_interval:
+        # The first run is before NTP has answered: one more follows once it has,
+        # or a PC used for less than an hour a day would never prune by the clock.
+        synchronized = util.clock_synchronized()
+        if now_mono - self._last_retention_mono >= self._retention_interval or (
+            synchronized and not self._retention_by_clock
+        ):
             self._last_retention_mono = now_mono
+            self._retention_by_clock = synchronized
             with self._upkeep("保持期間を過ぎた記録の削除"):
                 self._storage.retention(
                     self._config.retention.raw,
@@ -823,14 +847,22 @@ class Recorder:
             if self._owns_storage:
                 self._storage.close()
             return 1
+        # Before the session opens: a stop while the samplers are set up must
+        # close it too, or the next boot reads it as a power cut.
+        previous_handlers = self._register_signals()
         try:
             return self._run()
         finally:
+            # A caller that keeps running (procdiag quick diagnoses next) must get
+            # Ctrl-C back as KeyboardInterrupt instead of a no-op stop request.
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
             if lock is not None:
                 os.close(lock)
 
     def _run(self) -> int:
         self._start_mono = self._clock()
+        self._suspended = _read_suspended()
         # Due at the first flush: recordings shorter than the interval (a PC used
         # for an hour at a time) would otherwise never prune.
         self._last_retention_mono = float("-inf")
@@ -860,8 +892,6 @@ class Recorder:
             self._ctx.selfmeter = self._selfmeter
 
         sched = self._schedule()
-        # Register signal handlers (main thread only).
-        previous_handlers = self._register_signals()
 
         # Run the scheduler loop (blocks until _stop is set).
         try:
@@ -877,10 +907,6 @@ class Recorder:
         else:
             saved = self._shut_down()
 
-        # A caller that keeps running (procdiag quick diagnoses next) must get
-        # Ctrl-C back as KeyboardInterrupt instead of a no-op stop request.
-        for signum, handler in previous_handlers.items():
-            signal.signal(signum, handler)
         return 0 if saved and self._file_loss is None else 1
 
     def _open_session(self) -> None:
