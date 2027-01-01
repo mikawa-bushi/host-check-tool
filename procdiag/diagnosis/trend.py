@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import operator
+import re
 import statistics
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
@@ -495,10 +496,48 @@ _SCRIPT_SUFFIXES = (
 )
 
 
+# Programs whose first argument that is no option is the script they run.
+_INTERPRETER = re.compile(
+    r"(python|node|ruby|perl|php|java|bash|dash|zsh|sh)[\d.]*", re.ASCII
+)
+# Options that give them something else to run: a module, or code.
+_RUNS_NO_SCRIPT = ("-m", "-c", "-e", "-r")
+
+
 def script_label(cmdline: Optional[str]) -> Optional[str]:
-    """The file name of the script *cmdline* runs (see :func:`script_path`)."""
+    """The file name of the script *cmdline* runs, when it is safe to show.
+
+    That of :func:`script_path`, or of a script started from its own folder
+    (``python3 app.py``).  The latter names no file for certain, so it is for
+    people to read and not to tell programs apart.
+    """
     path = script_path(cmdline)
-    return path.rsplit("/", 1)[-1] if path else None
+    if path:
+        return path.rsplit("/", 1)[-1]
+    program, *args = _whole_args(cmdline) or [""]
+    if not _INTERPRETER.fullmatch(program.rsplit("/", 1)[-1]):
+        return None
+    for arg in args:
+        if arg in _RUNS_NO_SCRIPT:
+            return None
+        if not arg.startswith("-"):
+            return arg if "/" not in arg and _is_plain_script(arg) else None
+    return None
+
+
+def _whole_args(cmdline: Optional[str]) -> list[str]:
+    args = (cmdline or "").split()
+    # The last one of a long command line may be cut short.
+    return args if len(cmdline or "") < CMDLINE_SAMPLE_CHARS else args[:-1]
+
+
+def _is_plain_script(arg: str) -> bool:
+    name = arg.rsplit("/", 1)[-1]
+    return (
+        name.endswith(_SCRIPT_SUFFIXES)
+        and not any(c in "=:@" for c in arg)
+        and not any(c.isdigit() for c in name)
+    )
 
 
 def script_path(cmdline: Optional[str]) -> Optional[str]:
@@ -510,23 +549,13 @@ def script_path(cmdline: Optional[str]) -> Optional[str]:
     process of the program may differ from it in digits.  A file that a module
     or another program gets as its argument is no script.
     """
-    if not cmdline:
-        return None
-    args = cmdline.split()
-    if len(cmdline) >= CMDLINE_SAMPLE_CHARS:
-        args = args[:-1]  # possibly cut short
+    args = _whole_args(cmdline)
     for before, arg in zip(["", *args], args):
         if arg == "-m":  # python -m module
             return None
-        name = arg.rsplit("/", 1)[-1]
-        if (
-            "/" in arg
-            and name.endswith(_SCRIPT_SUFFIXES)
-            and not any(c in "=:@" for c in arg)
-            and not any(c.isdigit() for c in name)
-        ):
+        if "/" in arg and _is_plain_script(arg):
             return arg
-        is_program = "/" in arg or name.endswith(_SCRIPT_SUFFIXES)
+        is_program = "/" in arg or arg.endswith(_SCRIPT_SUFFIXES)
         if is_program and before and not before.startswith("-"):
             return None  # what follows are its arguments
     return None
