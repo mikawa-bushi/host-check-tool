@@ -120,3 +120,20 @@ def test_rss_is_judged_where_the_kernel_does_not_tell_files_apart(record):
     store = record(lambda m: (m * MiB, 0, 0), status=lambda *_: "Name:\tworker\n")
 
     assert _leaks(store) == [60]
+
+
+@pytest.mark.parametrize("groups", [337, 400])
+def test_file_pages_are_read_for_a_user_in_hundreds_of_groups(record, groups):
+    """The ``Groups`` line, which comes first, can fill several kilobytes.
+
+    With 337 groups the first 4096 bytes end within the ``RssFile`` number.
+    """
+
+    def status(*memory: int) -> str:
+        ids = " ".join(str(1_000_000_000 + n) for n in range(groups))
+        # As many lines as Linux writes between the two.
+        return f"Groups:\t{ids} \nVmPeak:\t{'0' * 300} kB\n" + _status(*memory)
+
+    store = record(lambda m: (3 * MiB, m * 2 * MiB, 0), status=status)
+
+    assert _leaks(store) == []
