@@ -4,7 +4,7 @@ Conclusion-first host-resource diagnosis: ``procdiag record`` collects
 metrics, ``procdiag check`` runs all rules and prints the root cause and
 next steps.  ``procdiag quick`` runs snapshot, a short record and check in
 one go for a first-time user.  The remaining commands support that core
-workflow (status, export, explain, prune) or system integration (service).
+workflow (status, export, explain, prune) or system integration (service, mcp).
 
 Design mirrors netdiag's ``cli.py`` where possible:
 
@@ -682,6 +682,7 @@ def init(dir: str) -> None:
 
 @cli.command()
 @_config_option()
+@_db_option("記録状況を確認する DB ファイル (既定: config の db_path)。")
 @click.option(
     "--format",
     "fmt",
@@ -697,7 +698,11 @@ def init(dir: str) -> None:
     help="記号を ASCII ([OK]/[WARN]/[CRIT]/[INFO]) で出力する。",
 )
 def snapshot(
-    config_path: Optional[str], fmt: str, no_color: bool, ascii_: bool
+    config_path: Optional[str],
+    db_path: Optional[str],
+    fmt: str,
+    no_color: bool,
+    ascii_: bool,
 ) -> None:
     """記録なしで、いまのホストの状態をその場で網羅チェックします (数秒)。
 
@@ -710,7 +715,7 @@ def snapshot(
     from . import snapshot as snapshot_mod
     from .core.util import should_use_color
 
-    cfg = _load_config(config_path, uses_db=False)
+    cfg = _load_config(config_path, db_path, uses_db=False)
     items = snapshot_mod.run_snapshot(cfg)
     hostname = _host_label(cfg)
     if fmt == "json":
@@ -1638,6 +1643,42 @@ def doctor(
             click.echo(f"{symbols['ok']} すべての観測能力が利用可能です")
 
     sys.exit(2 if degraded_count else 0)
+
+
+# ---------------------------------------------------------------------------
+# mcp
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@_db_option(
+    "診断対象の DB ファイル (既定: --config の db_path。--config も無ければ ./procdiag.db)。"
+)
+@_config_option("設定ファイルのパス。省略時は ./config.py を読まず、既定の設定を使う。")
+def mcp(db_path: Optional[str], config_path: Optional[str]) -> None:
+    """AI エージェントがこのホストの状態と診断を調べるための MCP サーバーです。
+
+    MCP クライアント (Claude Code など) が起動し、標準入出力でやり取りします。
+    使えるのは読み取り専用の snapshot・check・compare・status・doctor・explain です。
+
+    相対パスは、サーバーを起動したフォルダからの位置です。
+    """
+    from .config import ProcdiagConfig
+    from .mcp import serve
+
+    def absolute(path: str) -> str:
+        return os.path.abspath(os.path.expanduser(path))
+
+    _refuse_empty(config=config_path, db=db_path)
+    setup = []
+    if config_path is not None:
+        config = absolute(config_path)
+        if not os.path.exists(config):
+            _fail(f"設定ファイルが見つかりません: {config}")
+        setup.append(f"--config={config}")
+    if db_path is not None or config_path is None:
+        setup.append(f"--db={absolute(db_path or ProcdiagConfig().db_path)}")
+    serve(setup)
 
 
 # ---------------------------------------------------------------------------
