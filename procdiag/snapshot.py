@@ -35,6 +35,7 @@ from .core.util import (
     dumps_json,
     humanize_bytes,
     humanize_duration,
+    local_minute,
     neutralized_lines,
     shell_quote,
     storable_text,
@@ -495,6 +496,31 @@ def _check_services(item: _Item, config: ProcdiagConfig) -> List[SnapshotItem]:
     return items
 
 
+def _oom_detail(kills: List[kernlog.OomKill]) -> str:
+    """Which programs *kills* ended, when last, and whose memory ran out."""
+    # The kernel keeps 15 characters of a name.
+    names = [k.victim.name[:15] for k in kills]
+    programs = Counter(names).most_common()
+    last = f"最後は {local_minute(kills[-1].ts)}"
+    if len(programs) == 1:
+        facts = [names[0], last]
+    else:
+        shown = ", ".join(f"{name} {n}件" for name, n in programs[:_TOP_N])
+        rest = sum(n for _, n in programs[_TOP_N:])
+        facts = [shown + (f", ほか {rest}件" if rest else "")]
+        facts.append(f"{last} の {names[-1]}")
+    for cause, n in (
+        (
+            "コンテナやサービスのメモリ上限 (cgroup) が原因",
+            sum(k.victim.cgroup_limit for k in kills),
+        ),
+        ("ホスト全体のメモリ不足が原因", sum(k.victim.host_wide for k in kills)),
+    ):
+        if n:
+            facts.append(cause if n == len(kills) else f"{n}件は{cause}")
+    return f" ({'。'.join(facts)})"
+
+
 @_check("カーネル", "kernel_log", "カーネルログ (24時間)")
 def _check_kernel_log(item: _Item) -> List[SnapshotItem]:
     from .diagnosis.crash import KERNEL_SEVERITY
@@ -517,7 +543,11 @@ def _check_kernel_log(item: _Item) -> List[SnapshotItem]:
         (KERNEL_SEVERITY.get(k, Severity.WARNING).value for k in counts),
         key=STATUSES.index,
     )
-    detail = ", ".join(f"{kernlog.LABELS.get(k, k)} {n}件" for k, n in counts.items())
+    detail = ", ".join(
+        f"{kernlog.LABELS.get(k, k)} {n}件"
+        + (_oom_detail(kills) if k == "oom" and kills else "")
+        for k, n in counts.items()
+    )
     return [
         item(
             status,
