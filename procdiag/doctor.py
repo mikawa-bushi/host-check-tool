@@ -159,8 +159,8 @@ def _check_root() -> _Outcome:
         return (
             "info",
             f"root ですが、{refused} 個のプロセスの I/O・PSS は読めず、欠損として記録"
-            "されます (コンテナなら --cap-add=SYS_PTRACE で CAP_SYS_PTRACE を付けると"
-            "読めることがあります)",
+            "されます (コンテナでは、CAP_SYS_PTRACE が無い (--cap-add=SYS_PTRACE で付く) か、"
+            "AppArmor などのプロファイルに止められています)",
         )
     return "info", "root: 全プロセスの I/O・PSS を取得可能"
 
@@ -182,7 +182,7 @@ def _check_io_counters() -> _Outcome:
         "degraded",
         f"I/O 欠損率 約 {miss_pct}% (読めないプロセス {refused}/{total})"
         " — IO-BOTTLENECK-01 の"
-        " 確証度が下がります (cgroup 統計で部分代替)",
+        " 確証度が下がります (サービスを記録できるときは cgroup 統計で部分代替)",
     )
 
 
