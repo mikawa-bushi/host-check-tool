@@ -14,6 +14,7 @@ from datetime import datetime
 import pytest
 from click.testing import CliRunner
 from synth import add_sys_baseline, disk_row, make_db
+from test_process_identity import _recording as _process_recording
 from test_rules_v4 import _POLL, _record_session, _unit
 
 from procdiag.cli import cli
@@ -313,3 +314,105 @@ class TestPowerLostForDays:
         db = self._after_power_loss(tmp_path, up=60)
 
         assert _check(db, "UNCLEAN-SHUTDOWN-01")[1]["findings"] == []
+
+
+class TestFdLimitReached:
+    """A program that leaks file descriptors stops growing at its limit."""
+
+    _LIMIT = 1024
+
+    def _db(self, directory, *processes, limit=_LIMIT, hours=30):
+        """*processes* are ``(pid, first hour, last hour, fds)``, of one program."""
+        store, (proc_id,) = _process_recording(
+            directory,
+            hours,
+            [("gateway", "/opt/gateway")],
+            lambda h: [
+                (0, pid, 10_000_000, int(fds(h)), 10)
+                for pid, first, last, fds in processes
+                if first <= h < last
+            ],
+        )
+        store.set_proc_fd_limits(proc_id, limit, 4 * limit)
+        store.flush(reason="synth")
+        path = store.path
+        store.close()
+        return path
+
+    @staticmethod
+    def _leak(h):
+        """100 an hour, until nothing more can be opened after 10 hours."""
+        return min(1024, 24 + 100 * h)
+
+    def test_a_process_at_its_limit_is_critical(self, tmp_path):
+        db = self._db(tmp_path, (77, 0, 30, self._leak))
+
+        code, data = _check(db, "FD-LEAK-01")
+
+        (f,) = data["findings"]
+        assert (code, f["subject"], f["severity"]) == (1, "gateway", "critical")
+        assert "上限" in f["summary"] and "1024" in f["summary"]
+        assert "増加中" not in f["proposal"]
+
+    def test_compare_does_not_call_it_resolved(self, tmp_path):
+        before = self._db(tmp_path / "a", (77, 0, 9, self._leak), hours=9)
+        after = self._db(tmp_path / "b", (77, 0, 9, lambda h: 1024), hours=9)
+
+        code, data = _json("compare", before, after, "--only", "FD-LEAK-01")
+
+        (row,) = data["rows"]
+        assert (code, row["verdict"]) == (1, "worse")
+
+    def test_a_restarted_program_that_leaks_again_is_reported(self, tmp_path):
+        db = self._db(
+            tmp_path,
+            (77, 0, 24, self._leak),
+            (78, 24, 30, lambda h: self._leak(h - 24)),
+        )
+
+        (f,) = _check(db, "FD-LEAK-01")[1]["findings"]
+
+        assert f["severity"] == "warning"
+        assert f["evidence"]["slope_fd_per_h"] == pytest.approx(100, rel=0.05)
+
+    @pytest.mark.parametrize(
+        ("limit", "processes"),
+        [
+            pytest.param(
+                1024,
+                [(77, 0, 15, _leak.__func__), (78, 15, 30, lambda h: 24)],
+                id="restarted",
+            ),
+            pytest.param(
+                1024,
+                [(77, 0, 30, lambda h: 24 if h > 15 else min(1024, 24 + 100 * h))],
+                id="closed-them-itself",
+            ),
+            pytest.param(65536, [(77, 0, 30, lambda h: 1024)], id="far-from-limit"),
+            pytest.param(
+                5, [(77, 0, 30, lambda h: 5)], id="sandbox-that-may-open-no-more"
+            ),
+            pytest.param(
+                1024,
+                [(77, 0, 30, lambda h: min(2000, 100 + 150 * h))],
+                id="raised-its-limit-after-it-was-read",
+            ),
+        ],
+    )
+    def test_a_process_that_can_open_files_is_not_reported(
+        self, tmp_path, limit, processes
+    ):
+        db = self._db(tmp_path, *processes, limit=limit)
+
+        assert _check(db, "FD-LEAK-01")[1]["findings"] == []
+
+    def test_the_worker_at_its_limit_stands_for_the_program(self, tmp_path):
+        db = self._db(
+            tmp_path,
+            (77, 0, 30, lambda h: 1024),
+            (78, 0, 30, lambda h: 30 + 10 * h),
+        )
+
+        (f,) = _check(db, "FD-LEAK-01")[1]["findings"]
+
+        assert (f["severity"], f["evidence"]["pid"]) == ("critical", 77)
