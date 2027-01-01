@@ -529,20 +529,20 @@ class TestSvgDownsample:
 
         now = time.time()
         series = [(now + i, float(i % 100)) for i in range(10_000)]
-        svg = _polyline_svg(series, label="テスト", unit="%")
+        svg = _polyline_svg(series, label="テスト")
         assert len(svg.encode("utf-8")) < 500_000
 
     def test_empty_series_svg(self) -> None:
         from procdiag.report import _polyline_svg
 
-        svg = _polyline_svg([], label="空データ", unit="%")
+        svg = _polyline_svg([], label="空データ")
         assert "データなし" in svg
         assert "<svg" in svg
 
     def test_single_point_no_crash(self) -> None:
         from procdiag.report import _polyline_svg
 
-        svg = _polyline_svg([(time.time(), 42.0)], label="1点", unit="%")
+        svg = _polyline_svg([(time.time(), 42.0)], label="1点")
         assert "<svg" in svg
 
     def test_psi_svg_three_series(self) -> None:

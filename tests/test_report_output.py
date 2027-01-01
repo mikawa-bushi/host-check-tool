@@ -541,7 +541,7 @@ class TestShortRecordingCharts:
         html = _written(
             tmp_path, "--db", _short_recording(tmp_path), "--format", "html"
         ).decode()
-        for title in ("CPU使用率", "CPU最大コア", "メモリ使用量 (bytes)", "PSI"):
+        for title in ("CPU使用率", "CPU最大コア", "メモリ使用量", "PSI"):
             svg = html[: html.index(f">{title}</text>")]
             svg = svg[svg.rindex("<svg") :]
             lines = re.findall(r'<polyline points="([^"]*)"', svg)
