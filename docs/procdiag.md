@@ -73,7 +73,7 @@ procdiag check -o report.html
 | コマンド | 目的 |
 |---|---|
 | `procdiag quick` | 初めての人向け。snapshot・短い記録 (既定 1 時間、`--duration`)・診断を 1 回で行い、記録 DB と HTML レポート (最初の snapshot の結果の表も載る) を `--out` (既定 `./procdiag-quick-<日時>`) に置く。Ctrl-C で記録を早めに終えても診断する。snapshot か診断に warning/critical があれば exit 1 |
-| `procdiag snapshot` | 記録なしで現在のホスト状態を網羅チェックする (warning/critical で exit 1) |
+| `procdiag snapshot` | 記録なしで現在のホスト状態を網羅チェックする (warning/critical で exit 1)。「記録状況」で見る DB は `--db` で選べる |
 | `procdiag init [DIR]` | `config.py` と `data/` を生成する |
 | `procdiag record` | 常駐ループで 3 層サンプリングを実行する |
 | `procdiag check` | 記録済み DB に診断ルールを実行し改善提案を出力する。`-o report.html` / `-o report.json` でファイルに書き出す |
@@ -86,6 +86,7 @@ procdiag check -o report.html
 | `procdiag bundle` | 記録 DB・レポート・snapshot・doctor を 1 つの tar.gz にまとめる (持ち出し解析用) |
 | `procdiag service print` | systemd ユニットファイルを標準出力に表示する |
 | `procdiag service install` | user systemd ユニットを `~/.config/systemd/user/` に配置する |
+| `procdiag mcp` | AI エージェントがこのホストの状態と診断を調べるための MCP サーバーを、標準入出力で動かす。読み取り専用 |
 
 ### record の主要オプション
 
@@ -261,6 +262,36 @@ procdiag compare before.db after.db                              # 2 つの DB (
 
 優先順位は 1 > 3 > 2 > 0。CI では `3` を「まだ判定できない (記録を続ける)」として扱える。ただし、名前だけで突き合わせた行と、測っていないディスク・フォルダの行は、記録を続けても判定できない。修正前が info だけの検出は判定不能でも `3` にしない。
 
+### mcp — AI エージェントから使う
+
+`procdiag mcp` は、MCP (Model Context Protocol) のクライアントが起動するサーバーである。クライアントへの登録方法は README を参照。
+
+| ツール | 答える問い | 引数 (すべて省略できる。`compare` は期間の指定が要る) |
+|---|---|---|
+| `snapshot` | 今、健康か。記録は要らない | なし |
+| `check` | 何が起きていたか、原因は何か、どう直すか | `since`, `until`, `rules` |
+| `compare` | 対策は効いたか | `at`、または `before` と `after`。`rules` |
+| `status` | 記録はあるか、いつからいつまでか | なし |
+| `doctor` | このホストで何を観測できるか | なし |
+| `explain` | ルールは何を検出するか | `name` |
+
+`rules` は `--only` に当たるルール ID の配列で、ほかの引数は同じ名前のオプションと同じ書き方をする。
+サーバーは呼び出しごとに同じ名前のコマンドを動かし、そのテキスト出力を返す。警告があれば 2 つ目のテキストとして付ける。
+問題が見つかったこと (終了コード 1) は、ツールの失敗ではない。引数の誤りや DB が無いときは `isError` が真になり、理由が返る。
+300 秒たっても終わらない呼び出しは止める。同時に動かすのは 4 つまでで、残りは順番を待つ。
+
+安全のための決まり:
+
+- どのツールも読み取り専用である。記録の開始・変更・削除はできない。
+- エージェントはパスを渡せない。DB と設定ファイルは、サーバーを登録する人が `--db` と `--config` で決める。設定ファイルは Python として実行されるためである。
+- 相対パスは、サーバーを起動したフォルダからの位置になる。どちらも省くと、そのフォルダの `procdiag.db` を読む。
+- クライアントは開いているフォルダでサーバーを起動することがある。そのフォルダの `config.py` は、`--config` で指定しない限り読まない。
+- `--config` のファイルが無いときは、起動せず終了コード `4` で終わる。DB が無くても起動し、`snapshot`・`doctor`・`explain` は使える。
+- サーバー自身は外部と通信しない。ただし、結果に入るホスト名・プロセス名・パスを、クライアントが AI のサービスに送ることがある。
+- プロセス名やログの行には、他人が書いた文が入ることがある。サーバーは、それを指示として扱わないようエージェントに伝えるが、従わないことを保証はできない。
+
+対応するプロトコルの版は `2026-07-28` と、`initialize` で始まる `2025-11-25`・`2025-06-18`・`2025-03-26`・`2024-11-05` である。
+
 ---
 
 ## セキュリティ運用上の注意（設定ファイル）
@@ -301,6 +332,7 @@ host-check-tool/
 │   ├── kernlog.py        # カーネルログ (journal のカーネルの行) の異常行の分類
 │   ├── export.py         # CSV / JSON エクスポート
 │   ├── service.py        # systemd ユニット生成
+│   ├── mcp.py            # AI エージェント向けの MCP サーバー (procdiag mcp)
 │   ├── report.py         # terminal / JSON / HTML+SVG レポート生成
 │   ├── samplers/
 │   │   ├── __init__.py   # eager import → @register_sampler 登録

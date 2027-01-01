@@ -68,7 +68,7 @@ procdiag bundle
 | コマンド | 内容 |
 |---|---|
 | `procdiag quick` | 初めての人向け。snapshot・短い記録 (既定 1 時間)・診断を 1 回で行い、HTML レポートを書き出す (Ctrl-C で記録を早めに終えても診断する) |
-| `procdiag snapshot` | 記録なしで現在のホスト状態を網羅チェック (warning/critical で exit 1) |
+| `procdiag snapshot` | 記録なしで現在のホスト状態を網羅チェック (warning/critical で exit 1)。「記録状況」で見る DB は `--db` で選べる |
 | `procdiag init [DIR]` | `config.py` と `data/` を生成 |
 | `procdiag record` | 常駐ループで CPU/メモリ/ディスクを記録 |
 | `procdiag check` | 記録済みデータに診断ルールを実行し改善提案を出力 (`-o report.html` / `-o report.json` でファイルに) |
@@ -81,6 +81,7 @@ procdiag bundle
 | `procdiag bundle` | 記録 DB・レポート・snapshot・doctor を 1 つの tar.gz に (コマンドラインは既定で削除) |
 | `procdiag service print` | systemd ユニットファイルを表示 |
 | `procdiag service install` | user systemd ユニットを配置 |
+| `procdiag mcp` | AI エージェントがこのホストの状態と診断を調べるための MCP サーバー (読み取り専用) |
 
 主要オプション:
 
@@ -296,6 +297,36 @@ user ユニットは `--config` を付ける運用を勧める。付けないと
 以前の README の手順 (`--config /etc/procdiag/config.py` と、`./procdiag.db` のような相対パスの `db_path`) で作ったユニットは、
 ユニットの作業フォルダ (user ユニットはホームフォルダ、system ユニットは `/`) の `procdiag.db` に記録していた。
 更新後もその DB に記録を続け、`journalctl` に警告を 1 行出す。`db_path` をその絶対パスに書き換えると警告は消える。
+
+## AI エージェントから使う (MCP)
+
+`procdiag mcp` は MCP サーバーである。Claude Code などの MCP クライアントにつなぐと、エージェントが
+このホストの状態と記録の診断を直接調べられる。
+
+```bash
+claude mcp add procdiag -- procdiag mcp --db /abs/path/procdiag.db
+```
+
+JSON で設定するクライアントには、次のように書く。
+
+```json
+{
+  "mcpServers": {
+    "procdiag": {
+      "command": "procdiag",
+      "args": ["mcp", "--db", "/abs/path/procdiag.db"]
+    }
+  }
+}
+```
+
+`procdiag` が見つからないときは、`command -v procdiag` で出る絶対パスを書く。
+しきい値などの設定も使うときは `--config /abs/path/config.py` を付ける。
+
+エージェントが使えるのは `snapshot`・`check`・`compare`・`status`・`doctor`・`explain` で、どれも読み取り専用である。
+記録は始められないので、先に人が `procdiag record` を動かしておく。記録が無くても `snapshot` は使える。
+結果にはホスト名・プロセス名・パスが入り、クライアントを通して AI のサービスに送られることがある。
+くわしくは [docs/procdiag.md](docs/procdiag.md) の「mcp」を参照。
 
 ## 設定
 
