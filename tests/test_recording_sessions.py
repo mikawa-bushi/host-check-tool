@@ -44,6 +44,13 @@ class Host:
         monkeypatch.setattr(
             psutil, "boot_time", lambda: float(int(self.now + self.off - self.up))
         )
+        monkeypatch.setattr(
+            storage_mod, "clock_synchronized", lambda: self.ntp_set, raising=False
+        )
+
+    @property
+    def ntp_set(self):
+        return self.up > 160.0
 
     def boot(self):
         self.up, self.off = 40.0, self.ahead
@@ -51,7 +58,7 @@ class Host:
     def sleep(self, seconds):
         self.now += max(seconds, 0.01)
         self.up += max(seconds, 0.01)
-        if self.up > 160.0:
+        if self.ntp_set:
             self.off = 0.0
 
     def record(self, path, seconds, *, kernel_log=None, cut=False, config=None):
