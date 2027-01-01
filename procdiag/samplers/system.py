@@ -22,8 +22,9 @@ testable logic at module scope.
 from __future__ import annotations
 
 import time
+from collections import deque
 from pathlib import Path
-from typing import Container, Dict, List, Optional, Tuple
+from typing import Container, Deque, Dict, List, Optional, Tuple
 
 import psutil
 
@@ -45,9 +46,15 @@ from .blockdev import is_partition, is_stacked
 
 _PSI_KINDS = ("some", "full")
 _PSI_AVG_KEYS = ("avg10", "avg60", "avg300")
-# The sampler only consumes the 10-second averages (some_avg10 / full_avg10);
-# restrict per-tick parsing to these to skip avg60/avg300/total conversions.
-_PSI_USED_KEYS = frozenset({"avg10"})
+# The sampler only consumes the 10-second averages (some_avg10 / full_avg10) and
+# the stalled microseconds; restrict per-tick parsing to these.
+_PSI_USED_KEYS = frozenset({"avg10", "total"})
+# The stretch avg10 covers.  Over a longer one the stalled share is thinned out by
+# what came before, and says less about now than avg10 does.
+_PSI_AVERAGE_SEC = 10.0
+# The kernel updates avg10 every 2 s, sometimes a little late: a short stall can be
+# over for that long when the average first shows it.
+_PSI_UPDATE_SEC = 2.5
 # /proc/pressure/<file> -> (snapshot key prefix, PSI kinds recorded for it).
 # The cpu file's "full" line is meaningless at the system level, so only
 # "some" is kept for it.
@@ -78,9 +85,9 @@ def parse_psi(text: str, *, keys: "frozenset[str] | None" = None) -> Dict[str, f
     readable file (e.g. a kernel that omits the ``full`` line for ``cpu``)
     still returns whatever data is present rather than raising.
 
-    When *keys* is given (e.g. ``{"avg10"}``), only those metric keys are
+    When *keys* is given (e.g. ``{"avg10", "total"}``), only those metric keys are
     parsed; the per-tick sampler passes an allowlist so it does not float-
-    convert ``avg60``/``avg300``/``total`` tokens it never uses.
+    convert ``avg60``/``avg300`` tokens it never uses.
     """
     result: Dict[str, float] = {}
     for line in text.splitlines():
@@ -163,6 +170,10 @@ class SystemSampler(Sampler):
     def __init__(self) -> None:
         # Cumulative swap / disk-I/O counters -> per-tick deltas.
         self._deltas = CounterDelta()
+        # When the PSI files were last read (monotonic).
+        self._psi_read_at = 0.0
+        # (read at, % of the time since the read before that was stalled, by key).
+        self._psi_shares: Deque[Tuple[float, Dict[str, float]]] = deque()
         # Most recent snapshot exposed to the trigger / recorder.
         self.last_snapshot: Optional[SystemSnapshot] = None
 
@@ -175,11 +186,13 @@ class SystemSampler(Sampler):
 
         If ``/proc/pressure/cpu`` is absent or unreadable (PSI disabled reads
         fail with EOPNOTSUPP), the session lacks :attr:`Capability.PSI`.
+        The first tick counts stalled time from here.
         """
         cpu_pressure = ctx.proc_root / "pressure" / "cpu"
         try:
             cpu_pressure.read_text()
             ctx.capabilities[Capability.PSI.value] = True
+            self._read_pressure(ctx.proc_root / "pressure")
         except OSError as exc:
             ctx.lacks(
                 Capability.PSI,
@@ -217,8 +230,9 @@ class SystemSampler(Sampler):
 
         # --- PSI (direct /proc read) ---
         psi: Optional[Dict[str, Optional[float]]] = None
+        psi_recent: Optional[Dict[str, float]] = None
         if ctx.capabilities.get("psi", False):
-            psi = self._read_pressure(ctx.proc_root / "pressure")
+            psi, psi_recent = self._read_pressure(ctx.proc_root / "pressure")
         psi_cols = psi or {}
 
         # --- Self metrics ---
@@ -236,6 +250,7 @@ class SystemSampler(Sampler):
             mem_available=vmem.available,
             swap_out_delta=swap_out_delta,
             psi=psi,
+            psi_recent=psi_recent,
         )
 
         row = make_row(
@@ -302,21 +317,40 @@ class SystemSampler(Sampler):
         ]
         return sum(read[n] for n in counted), sum(write[n] for n in counted)
 
-    @classmethod
-    def _read_pressure(cls, pressure_dir: Path) -> Dict[str, Optional[float]]:
-        """Read the 10-second PSI averages into snapshot keys (``cpu_some10`` …).
+    def _read_pressure(
+        self, pressure_dir: Path
+    ) -> Tuple[Dict[str, Optional[float]], Dict[str, float]]:
+        """Read PSI into snapshot keys (``cpu_some10`` …): averages, recent shares.
 
+        The first dict has the kernel's 10-second averages, the second the highest
+        percentage of stalled time between two calls, of those the averages may
+        not show yet (none when the last call is longer ago than they reach).
         A file that cannot be read contributes no keys, so the matching
         ``sys_samples`` columns are recorded as NULL for that tick.
         """
-        psi: Dict[str, Optional[float]] = {}
+        read_at = time.monotonic()
+        elapsed = read_at - self._psi_read_at
+        self._psi_read_at = read_at
+        average: Dict[str, Optional[float]] = {}
+        now: Dict[str, float] = {}
         for filename, prefix, kinds in _PSI_SOURCES:
-            vals = cls._read_psi(pressure_dir / filename)
+            vals = self._read_psi(pressure_dir / filename)
             if vals is None:
                 continue
             for kind in kinds:
-                psi[f"{prefix}_{kind}10"] = vals.get(f"{kind}_avg10")
-        return psi
+                key = f"{prefix}_{kind}10"
+                average[key] = vals.get(f"{kind}_avg10")
+                total = vals.get(f"{kind}_total")
+                if total is None:
+                    continue
+                stalled_usec = self._deltas.update(f"psi_{key}", int(total))
+                if stalled_usec is not None and 0 < elapsed <= _PSI_AVERAGE_SEC:
+                    now[key] = min(100.0, stalled_usec / (elapsed * 1e4))
+        shares = self._psi_shares
+        shares.append((read_at, now))
+        while read_at - shares[0][0] > _PSI_UPDATE_SEC + elapsed:
+            shares.popleft()
+        return average, {key: max(s.get(key, 0.0) for _, s in shares) for key in now}
 
     @staticmethod
     def _read_load1(proc_root: Path) -> Optional[float]:

@@ -15,11 +15,21 @@ Design decisions that mirror alerting.py:
   (monotonic clock).  Different types are tracked independently.
 
 * Storm aggregation: once the total fire count within the trailing 5-minute
-  window reaches ``spike_storm_threshold``, individual triggers are suppressed
-  and a single ``trigger_type="storm"`` decision is emitted.  The system
-  stays in storm mode (silent except for the one storm event already emitted)
-  until the window count falls below ``storm_threshold / 2`` (hysteresis).
-  After the storm clears, normal operation resumes.
+  window reaches ``spike_storm_threshold``, a single ``trigger_type="storm"``
+  decision is emitted and the types that fired in the window stay silent until
+  the window count falls below ``storm_threshold / 2`` (hysteresis).  A type
+  that has not fired in the window still fires once, under its own name: a long
+  CPU load must not hide the moment memory runs short.
+
+* One decision per tick.  When several types are over their limits, the first
+  one that may fire does, and the next one at the next tick.
+
+* PSI averages lag: after a load ends, ``avg10`` stays above the limit for ten
+  seconds and more, and a spike recorded then names processes that had nothing
+  to do with it.  So the share of time stalled between two recent ticks
+  (``SystemSnapshot.psi_recent``) must be above the limit as well.  It reaches
+  back as far as the averages can be late, so that a short stall, over before
+  the average shows it, is not missed.
 
 PSI fallback (``psi_available=False``): instead of reading PSI fields the
 trigger uses coarse system metrics from ``SystemSnapshot``:
@@ -33,13 +43,22 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque
+from typing import Deque, Iterator
 
 from ..config import TriggerConfig
 from ..core.sampler import SystemSnapshot
 
 # Length of the storm-detection sliding window in seconds.
 _STORM_WINDOW_SEC = 300.0  # 5 minutes
+
+# (trigger type, PSI key) in the order they are tried; the limit of a key is the
+# ``TriggerConfig`` field ``psi_<key>``.
+_PSI_LIMITS = (
+    ("cpu", "cpu_some10"),
+    ("memory", "mem_some10"),
+    ("memory", "mem_full10"),
+    ("io", "io_some10"),
+)
 
 
 @dataclass
@@ -83,15 +102,10 @@ class SpikeTrigger:
         self._last_fire: dict[str, float] = {}
 
         # Sliding window of (mono_now, trigger_type) pairs for storm detection.
-        # We only need the timestamps so a plain deque is sufficient.
-        self._fire_times: Deque[float] = deque()
+        self._fires: Deque[tuple[float, str]] = deque()
 
-        # Storm state:
-        # _in_storm       — True while we are in storm mode.
-        # _storm_emitted  — True after the single storm event has been returned
-        #                   (subsequent ticks in storm mode return None).
+        # True from the storm decision until the window has thinned out.
         self._in_storm: bool = False
-        self._storm_emitted: bool = False
 
     # ------------------------------------------------------------------
     # Public interface
@@ -104,66 +118,34 @@ class SpikeTrigger:
         tests).  It is used both for debounce checks and for maintaining the
         storm-detection window.
         """
-        # Purge stale entries from the sliding window.
         self._evict_old(mono_now)
-
-        window_count = len(self._fire_times)
         threshold = self._cfg.spike_storm_threshold
-        half = threshold / 2.0
+        if self._in_storm and len(self._fires) < threshold / 2.0:
+            self._in_storm = False
 
-        # --- Storm exit check (hysteresis) -----------------------------------
-        if self._in_storm:
-            if window_count < half:
-                # Storm cleared — resume normal operation.
-                self._in_storm = False
-                self._storm_emitted = False
-            else:
-                # Still in storm; stay silent.
-                return None
+        decision = next(
+            (d for d in self._evaluate(snap) if self._may_fire(d, mono_now)), None
+        )
+        if decision is None:
+            return None
 
-        # --- Storm entry check -----------------------------------------------
-        if window_count >= threshold:
+        first_of_its_kind = not self._fired_lately(decision.trigger_type)
+        self._last_fire[decision.trigger_type] = mono_now
+        self._fires.append((mono_now, decision.trigger_type))
+
+        if first_of_its_kind or self._in_storm:
+            return decision
+        if len(self._fires) >= threshold:
             self._in_storm = True
-            if not self._storm_emitted:
-                self._storm_emitted = True
-                return SpikeDecision(
-                    trigger_type="storm",
-                    reason=f"スパイクストーム: 直近5分で{window_count}回発火 (閾値: {threshold}回)",
-                    psi_snapshot=snap.psi,
-                )
-            return None
-
-        # --- Normal evaluation -----------------------------------------------
-        candidate = self._evaluate(snap)
-        if candidate is None:
-            return None
-
-        # Debounce: suppress if the same type fired too recently.
-        cooldown = float(self._cfg.spike_cooldown_sec)
-        last = self._last_fire.get(candidate.trigger_type)
-        if last is not None and (mono_now - last) < cooldown:
-            return None
-
-        # Record this fire in the per-type tracker and the sliding window.
-        self._last_fire[candidate.trigger_type] = mono_now
-        self._fire_times.append(mono_now)
-
-        # Re-check storm entry after recording (the new fire may tip it over).
-        if len(self._fire_times) >= threshold:
-            self._in_storm = True
-            if not self._storm_emitted:
-                self._storm_emitted = True
-                return SpikeDecision(
-                    trigger_type="storm",
-                    reason=(
-                        f"スパイクストーム: 直近5分で{len(self._fire_times)}回発火"
-                        f" (閾値: {threshold}回)"
-                    ),
-                    psi_snapshot=snap.psi,
-                )
-            return None
-
-        return candidate
+            return SpikeDecision(
+                trigger_type="storm",
+                reason=(
+                    f"スパイクストーム: 直近5分で{len(self._fires)}回発火"
+                    f" (閾値: {threshold}回)"
+                ),
+                psi_snapshot=snap.psi,
+            )
+        return decision
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -172,55 +154,45 @@ class SpikeTrigger:
     def _evict_old(self, mono_now: float) -> None:
         """Remove fire records older than the 5-minute storm window."""
         cutoff = mono_now - _STORM_WINDOW_SEC
-        while self._fire_times and self._fire_times[0] <= cutoff:
-            self._fire_times.popleft()
+        while self._fires and self._fires[0][0] <= cutoff:
+            self._fires.popleft()
 
-    def _evaluate(self, snap: SystemSnapshot) -> SpikeDecision | None:
-        """Check thresholds and return the first matching decision, or None."""
+    def _fired_lately(self, kind: str) -> bool:
+        """Whether *kind* fired within the storm window."""
+        return any(fired == kind for _, fired in self._fires)
+
+    def _may_fire(self, decision: SpikeDecision, mono_now: float) -> bool:
+        """Whether neither the cooldown of its type nor a storm holds it back."""
+        kind = decision.trigger_type
+        if self._in_storm and self._fired_lately(kind):
+            return False
+        last = self._last_fire.get(kind)
+        return last is None or mono_now - last >= self._cfg.spike_cooldown_sec
+
+    def _evaluate(self, snap: SystemSnapshot) -> Iterator[SpikeDecision]:
+        """A decision for every limit *snap* is over, in the order they are tried."""
         if self._psi_available:
             return self._evaluate_psi(snap)
         return self._evaluate_fallback(snap)
 
-    def _evaluate_psi(self, snap: SystemSnapshot) -> SpikeDecision | None:
+    def _evaluate_psi(self, snap: SystemSnapshot) -> Iterator[SpikeDecision]:
         """PSI-based evaluation (kernel ≥ 4.20 with CONFIG_PSI=y)."""
-        psi = snap.psi or {}
+        average, recent = snap.psi or {}, snap.psi_recent or {}
+        for trigger_type, key in _PSI_LIMITS:
+            limit = getattr(self._cfg, f"psi_{key}")
+            value = average.get(key) or 0.0
+            # Without a share of stalled time the average alone decides.
+            if value > limit and recent.get(key, value) > limit:
+                yield SpikeDecision(
+                    trigger_type=trigger_type,
+                    reason=f"PSI {key.replace('_', ' ')}={value:.1f} > {limit}",
+                    psi_snapshot=snap.psi,
+                )
 
-        cpu_val = psi.get("cpu_some10", 0.0)
-        if cpu_val > self._cfg.psi_cpu_some10:
-            return SpikeDecision(
-                trigger_type="cpu",
-                reason=f"PSI cpu some10={cpu_val:.1f} > {self._cfg.psi_cpu_some10}",
-                psi_snapshot=snap.psi,
-            )
-
-        mem_some = psi.get("mem_some10", 0.0)
-        mem_full = psi.get("mem_full10", 0.0)
-        if mem_some > self._cfg.psi_mem_some10 or mem_full > self._cfg.psi_mem_full10:
-            label = (
-                f"PSI mem some10={mem_some:.1f} > {self._cfg.psi_mem_some10}"
-                if mem_some > self._cfg.psi_mem_some10
-                else f"PSI mem full10={mem_full:.1f} > {self._cfg.psi_mem_full10}"
-            )
-            return SpikeDecision(
-                trigger_type="memory",
-                reason=label,
-                psi_snapshot=snap.psi,
-            )
-
-        io_val = psi.get("io_some10", 0.0)
-        if io_val > self._cfg.psi_io_some10:
-            return SpikeDecision(
-                trigger_type="io",
-                reason=f"PSI io some10={io_val:.1f} > {self._cfg.psi_io_some10}",
-                psi_snapshot=snap.psi,
-            )
-
-        return None
-
-    def _evaluate_fallback(self, snap: SystemSnapshot) -> SpikeDecision | None:
+    def _evaluate_fallback(self, snap: SystemSnapshot) -> Iterator[SpikeDecision]:
         """Coarse fallback when PSI is unavailable (older kernels)."""
         if snap.cpu_total > 85.0:
-            return SpikeDecision(
+            yield SpikeDecision(
                 trigger_type="cpu",
                 reason=f"CPU使用率={snap.cpu_total:.1f}% > 85% (PSI非対応フォールバック)",
                 psi_snapshot=None,
@@ -230,7 +202,7 @@ class SpikeTrigger:
             avail_ratio = snap.mem_available / snap.mem_total
             if avail_ratio < 0.10:
                 pct = avail_ratio * 100.0
-                return SpikeDecision(
+                yield SpikeDecision(
                     trigger_type="memory",
                     reason=(
                         f"メモリavailable={pct:.1f}% < 10% (PSI非対応フォールバック)"
@@ -239,7 +211,7 @@ class SpikeTrigger:
                 )
 
         if snap.swap_out_delta > 0:
-            return SpikeDecision(
+            yield SpikeDecision(
                 trigger_type="io",
                 reason=(
                     f"スワップアウト増分={snap.swap_out_delta}bytes > 0"
@@ -247,5 +219,3 @@ class SpikeTrigger:
                 ),
                 psi_snapshot=None,
             )
-
-        return None
