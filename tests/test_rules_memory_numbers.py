@@ -2057,6 +2057,7 @@ def _sys_minutes(store, minutes):
 def _app_sample(ts, proc_id):
     return make_row(
         "proc_samples",
+        rss_file=None,
         ts=ts,
         proc_id=proc_id,
         pid=100,
@@ -2092,6 +2093,7 @@ def _pre_v4_recording(store, zombies_at):
             rows.append(
                 make_row(
                     "proc_samples",
+                    rss_file=None,
                     ts=ts,
                     proc_id=zed,
                     pid=20000 + j,

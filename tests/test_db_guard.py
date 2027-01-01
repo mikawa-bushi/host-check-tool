@@ -41,7 +41,9 @@ def _make_storage(tmp_path: Path, *, fill_mb: int = 0) -> Storage:
         n = fill_mb * 200  # ~200 rows ≈ 1 MB for the tiny test payloads
         for i in range(n):
             ts = now - i * 10.0
-            rows.append((ts, 1, 1000 + i, 5.0, 100 * _MB, None, 4, 20, None, None))
+            rows.append(
+                (ts, 1, 1000 + i, 5.0, 100 * _MB, None, 4, 20, None, None, None)
+            )
         store.buffer("proc_samples", rows)
         store.flush(reason="synth")
 

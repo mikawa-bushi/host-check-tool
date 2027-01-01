@@ -59,6 +59,7 @@ def _sys(ts, *, psi_io=0.0, psi_cpu=0.0, cpu=5.0, core=7.0):
 def _proc(ts, proc_id, *, read=0, write=0):
     return make_row(
         "proc_samples",
+        rss_file=None,
         ts=ts,
         proc_id=proc_id,
         pid=100 + proc_id,
@@ -472,6 +473,7 @@ class TestSinglecoreEpisodes:
         procs = [
             make_row(
                 "proc_samples",
+                rss_file=None,
                 ts=_T0 + i,
                 proc_id=proc_id,
                 pid=pid,
@@ -534,6 +536,7 @@ class TestSinglecoreEpisodes:
             [
                 make_row(
                     "proc_pid_rollup_1m",
+                    rss_file_avg=None,
                     ts_min=_T0 + 60 * m,
                     proc_id=proc_id,
                     pid=pid,

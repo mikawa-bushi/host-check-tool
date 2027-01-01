@@ -37,7 +37,7 @@ def _sys_row(ts: float) -> tuple:
 
 
 def _proc_row(ts: float, proc_id: int, pid: int) -> tuple:
-    return (ts, proc_id, pid, 10.0, 200_000_000, None, 4, 50, None, None)
+    return (ts, proc_id, pid, 10.0, 200_000_000, None, 4, 50, None, None, None)
 
 
 def _cg_row(ts: float, cg_id: int) -> tuple:

@@ -333,7 +333,7 @@ class FakeProcessSampler(Sampler):
     def collect(self, ctx: RunContext) -> list[SampleBatch]:
         self.run_count += 1
         ts = 3000.0 + self.run_count
-        row = (ts, 1, 1234, 5.0, 1024, None, 4, 10, None, None)
+        row = (ts, 1, 1234, 5.0, 1024, None, 4, 10, None, None, None)
         return [SampleBatch(table="proc_samples", rows=[row])]
 
 

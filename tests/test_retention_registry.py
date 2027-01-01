@@ -23,6 +23,7 @@ def _sample(store: Storage, proc_id: int, ts: float, pid: int = 100) -> None:
     values = dict.fromkeys(("pss", "num_fds", "io_read_delta", "io_write_delta"))
     row = make_row(
         "proc_samples",
+        rss_file=None,
         ts=ts,
         proc_id=proc_id,
         pid=pid,

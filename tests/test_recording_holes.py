@@ -103,6 +103,7 @@ def _proc_samples(store, proc_id: int, stamps, *, pss_mb=None) -> None:
         [
             make_row(
                 "proc_samples",
+                rss_file=None,
                 ts=ts,
                 proc_id=proc_id,
                 pid=4242,

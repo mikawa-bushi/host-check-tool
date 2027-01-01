@@ -186,7 +186,7 @@ def _cg_row(ts: float = 1.0, cg_id: int = 1):
 
 
 def _proc_row(ts: float = 1.0, proc_id: int = 1, pid: int = 100):
-    return (ts, proc_id, pid, 10.0, 200_000_000, None, 4, 50, None, None)
+    return (ts, proc_id, pid, 10.0, 200_000_000, None, 4, 50, None, None, None)
 
 
 def _disk_row(ts: float = 1.0):
@@ -554,7 +554,8 @@ def test_missing_io_ratio(tmp_db, until, expected):
     """The first row of a readable process does not count as unreadable in a short range."""
     assert tmp_db.missing_io_ratio(0.0, until) is None
     for ts in (1.0, 11.0, 21.0):
-        readable = _proc_row(ts, pid=1)[:-2] + ((None,) * 2 if ts == 1.0 else (10, 20))
+        io = (None, None) if ts == 1.0 else (10, 20)
+        readable = _proc_row(ts, pid=1)[:-3] + io + (None,)
         tmp_db.buffer("proc_samples", [readable, _proc_row(ts, pid=2)])
     tmp_db.buffer("proc_samples", [_proc_row(21.0, pid=3)] if until == 100.0 else [])
     tmp_db.flush()

@@ -40,8 +40,9 @@ from procdiag.samplers.process import ProcessSampler
 CG_EXPECTED_COLS = 8  # ts, cg_id, cpu_usec_delta, mem_current, mem_swap,
 #                        io_rbytes_delta, io_wbytes_delta, pids
 
-PROC_EXPECTED_COLS = 10  # ts, proc_id, pid, cpu_pct, rss, pss,
-#                           num_threads, num_fds, io_read_delta, io_write_delta
+PROC_EXPECTED_COLS = 11  # ts, proc_id, pid, cpu_pct, rss, pss,
+#                           num_threads, num_fds, io_read_delta, io_write_delta,
+#                           rss_file
 
 
 class _CgStub:

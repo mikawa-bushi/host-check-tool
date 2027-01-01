@@ -650,7 +650,7 @@ def _mem_leak(ev: Evidence) -> str:
             + _leaking_process(ev)
             + f"でメモリリーク疑い — RSS が {ev['slope_mb_per_h']:.1f} MB/時 の速度で"
             f"増加中 (観測時間 {span}時間、R²={r2})" + _leak_spread(ev),
-            "[根拠] proc_rollup_1m の rss_avg に対する線形回帰: "
+            "[根拠] proc_rollup_1m の RSS (読み込んだファイルの分を除く) に対する線形回帰: "
             f"slope={ev['slope_mb_per_h']:.2f} MB/h、R²={r2}、"
             f"サンプル数={_inert(ev['n'])}、観測期間={span}時間。"
             "R²>0.9 かつ継続的な増加傾向。" + grounds,

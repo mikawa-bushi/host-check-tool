@@ -28,6 +28,9 @@ Key design choices:
 * **PSS scrutiny mode** — if a process's ``proc_id`` is in ``pss_targets``
   (populated by T06 rules), the sampler additionally reads
   ``ctx.proc_root/<pid>/smaps_rollup`` and extracts the ``Pss:`` line.
+* **File pages** — ``RssFile`` of ``/proc/<pid>/status``, which any user may
+  read, is stored next to the RSS: pages of the files a process has mapped,
+  which the kernel drops when it needs memory.  MEM-LEAK-01 leaves them out.
 * **num_fds throttling** — ``num_fds()`` scans ``/proc/<pid>/fd`` and is the
   most expensive per-process call; it is sampled ~once per minute since
   FD-LEAK-01 only reads fds at 1-minute rollup granularity.
@@ -140,6 +143,19 @@ def _read_pss_bytes(smaps_rollup: Path) -> Optional[int]:
         return None
     except Exception:
         return None
+
+
+def _read_rss_file(status: str) -> Optional[int]:
+    """The ``RssFile`` of a ``/proc/<pid>/status`` in bytes, or None.
+
+    Linux 4.5 added the line; a kernel worker has none.
+    """
+    with suppress(OSError, ValueError):
+        with open(status, "rb", buffering=0) as f:
+            _, found, rest = f.read(4096).partition(b"\nRssFile:")
+        if found:
+            return int(rest.split(None, 1)[0]) * 1024
+    return None
 
 
 # The start time and the CPU time are both counted in ticks of 10 ms, so the
@@ -292,6 +308,7 @@ class ProcessSampler(Sampler):
             if proc_id in self.pss_targets:
                 pss = _read_pss_bytes(ctx.proc_root / str(pid) / "smaps_rollup")
 
+            status_file = f"{ctx.proc_root}/{pid}/status"
             rows.append(
                 make_row(
                     "proc_samples",
@@ -300,6 +317,7 @@ class ProcessSampler(Sampler):
                     pid=pid,
                     cpu_pct=reading.cpu,
                     rss=reading.rss,
+                    rss_file=_read_rss_file(status_file) if reading.rss else None,
                     pss=pss,
                     num_threads=reading.num_threads,
                     num_fds=reading.num_fds,

@@ -57,7 +57,9 @@ def _build_db(
         t = now - raw_hours * _HOUR
         while t < now:
             for p in range(procs):
-                raw.append((t, p, 1000 + p, 1.0, 50_000_000, None, 4, 20, None, None))
+                raw.append(
+                    (t, p, 1000 + p, 1.0, 50_000_000, None, 4, 20, None, None, None)
+                )
             t += 10.0
         raw.sort(reverse=newest_first)
         store.buffer("proc_samples", raw)

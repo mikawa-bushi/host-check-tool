@@ -636,7 +636,8 @@ class TestRecordingShorterThanALine:
         )
         store.conn.commit()
         store.buffer(
-            "proc_samples", [(start, proc_id, 100, 1.0, 10 * _MB, None, 1, 3, 0, 0)]
+            "proc_samples",
+            [(start, proc_id, 100, 1.0, 10 * _MB, None, 1, 3, 0, 0, None)],
         )
         store.buffer(
             "proc_counts",

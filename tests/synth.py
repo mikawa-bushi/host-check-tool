@@ -665,6 +665,7 @@ def add_zombie_series(
                     None,  # num_fds
                     None,  # io_read_delta
                     None,  # io_write_delta
+                    None,  # rss_file
                 )
             )
 
@@ -790,6 +791,7 @@ def add_proc_io_series(
                 20,  # num_fds
                 io_read_per_min,  # io_read_delta
                 io_write_per_min,  # io_write_delta
+                None,  # rss_file
             )
         )
     store.buffer("proc_samples", rows)
@@ -936,6 +938,7 @@ def add_oom_scenario(
                 50,  # num_fds
                 None,  # io_read_delta
                 None,  # io_write_delta
+                None,  # rss_file
             )
         )
     init_id = store.proc_id_for(
@@ -943,7 +946,7 @@ def add_oom_scenario(
     )
     store.conn.commit()
     proc_rows.extend(
-        (start_ts + i * 60.0, init_id, 1, 0.1, 10 * _MB, None, 1, 50, None, None)
+        (start_ts + i * 60.0, init_id, 1, 0.1, 10 * _MB, None, 1, 50, None, None, None)
         for i in range(int(total_hours * 60))
     )
     if proc_rows:

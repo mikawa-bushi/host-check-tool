@@ -302,6 +302,7 @@ def _add_proc_samples_pss(
                 20,  # num_fds
                 None,  # io_read_delta
                 None,  # io_write_delta
+                None,  # rss_file
             )
         )
     store.buffer("proc_samples", rows)

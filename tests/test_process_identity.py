@@ -40,6 +40,7 @@ _LEAK_RULES = ["MEM-LEAK-01", "FD-LEAK-01", "THREAD-LEAK-01"]
 def _sample(ts, proc_id, pid, *, rss, fds=40, threads=10, pss=None):
     return make_row(
         "proc_samples",
+        rss_file=None,
         ts=ts,
         proc_id=proc_id,
         pid=pid,
@@ -271,7 +272,10 @@ class TestEveryWorkerOfAPoolLeaks:
 
         store.buffer(
             "proc_pid_rollup_1m",
-            [rollup("proc_pid_rollup_1m", m, 6, pid=4000) for m in range(400)],
+            [
+                rollup("proc_pid_rollup_1m", m, 6, pid=4000, rss_file_avg=None)
+                for m in range(400)
+            ],
         )
         store.buffer(
             "proc_rollup_1m", [rollup("proc_rollup_1m", m, 3) for m in range(10, 390)]
@@ -1377,6 +1381,7 @@ class TestDatabaseFromBeforePids:
                 [
                     make_row(
                         "proc_pid_rollup_1m",
+                        rss_file_avg=None,
                         ts_min=start - m * 60,
                         proc_id=proc_id,
                         pid=777,
@@ -1483,7 +1488,10 @@ class TestClockStepBackAcrossThePidBump:
         )
         store.buffer(
             "proc_pid_rollup_1m",
-            [rollup("proc_pid_rollup_1m", m, 90, pid=777) for m in with_pids],
+            [
+                rollup("proc_pid_rollup_1m", m, 90, pid=777, rss_file_avg=None)
+                for m in with_pids
+            ],
         )
         store.flush(reason="synth")
 

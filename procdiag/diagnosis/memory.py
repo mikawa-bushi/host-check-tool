@@ -2,8 +2,8 @@
 
 Currently implements:
 
-- **MEM-LEAK-01**: Detect monotonically growing RSS in a process over the
-  observation window using linear regression, each process of a program on
+- **MEM-LEAK-01**: Detect monotonically growing RSS (without the pages of the
+  files the process has mapped) in a process over the observation window using linear regression, each process of a program on
   its own and followed across restarts (``trend.proc_instances``), reported
   once per program (``trend.worst_process_per_program``).
   Fires WARNING when slope > 1 MB/h and R² > 0.9; CRITICAL when the slope
@@ -97,7 +97,7 @@ def select_pss_targets(processes: ProcessColumns) -> list[int]:
     most ``_PSS_MAX_TARGETS`` proc_ids, steepest RSS slope first.
     """
     candidates: list[tuple[float, int]] = []  # (slope_mb_h, proc_id)
-    for instance in proc_instances(processes, "rss_avg"):
+    for instance in proc_instances(processes, "rss_held_avg"):
         fit = instance.fit(
             min_points=_PSS_PRECHECK_MIN_POINTS,
             min_span_hours=_PSS_PRECHECK_MIN_SPAN_HOURS,
@@ -126,8 +126,10 @@ class MemLeakRule(ProcessTrendRule, MeasuredRule):
     """Detect per-process memory leaks via linear regression on RSS rollups.
 
     Queries ``proc_rollup_1m`` for each registered process, fits a line to
-    the ``rss_avg`` time series, and fires when the slope and R² both exceed
-    their thresholds.
+    its RSS, and fires when the slope and R² both exceed their thresholds.
+    The pages of mapped files are left out (``rss_held_avg`` of
+    ``Storage.proc_rollup_columns``): the kernel drops them when it needs
+    memory, so a program that reads a large file through ``mmap`` leaks nothing.
     """
 
     rule_id = "MEM-LEAK-01"
@@ -137,7 +139,10 @@ class MemLeakRule(ProcessTrendRule, MeasuredRule):
     min_observation_hours = 6.0
     requires_rows = ("proc_rollup_1m",)
     headline = Headline("RSS 増加率", "MB/h", threshold="slope_warning_mb_h")
-    what = "proc_rollup_1m の rss_avg に線形回帰をかけ、増加傾向と R² で判定する"
+    what = (
+        "proc_rollup_1m の RSS (rss_avg) から、読み込んだファイルの分 (rss_file_avg) を"
+        "除いた値に線形回帰をかけ、増加傾向と R² で判定する"
+    )
     why = (
         "リークは『右肩上がりが続く』こと自体が証拠。"
         "R² > 0.9 は偶発的なスパイクでなく持続的増加であることを担保する"
@@ -152,7 +157,7 @@ class MemLeakRule(ProcessTrendRule, MeasuredRule):
     # Minimum slope (MB/h) to escalate to CRITICAL.
     slope_critical_mb_h: float = 50.0
 
-    _column = "rss_avg"
+    _column = "rss_held_avg"
     _unit = MiB
 
     def judge(
