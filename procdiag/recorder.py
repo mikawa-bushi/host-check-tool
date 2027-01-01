@@ -832,9 +832,16 @@ class Recorder:
             if self._owns_storage:
                 self._storage.close()
             return 1
+        # Before the session opens: a stop while the samplers are set up must
+        # close it too, or the next boot reads it as a power cut.
+        previous_handlers = self._register_signals()
         try:
             return self._run()
         finally:
+            # A caller that keeps running (procdiag quick diagnoses next) must get
+            # Ctrl-C back as KeyboardInterrupt instead of a no-op stop request.
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
             if lock is not None:
                 os.close(lock)
 
@@ -869,8 +876,6 @@ class Recorder:
             self._ctx.selfmeter = self._selfmeter
 
         sched = self._schedule()
-        # Register signal handlers (main thread only).
-        previous_handlers = self._register_signals()
 
         # Run the scheduler loop (blocks until _stop is set).
         try:
@@ -886,10 +891,6 @@ class Recorder:
         else:
             saved = self._shut_down()
 
-        # A caller that keeps running (procdiag quick diagnoses next) must get
-        # Ctrl-C back as KeyboardInterrupt instead of a no-op stop request.
-        for signum, handler in previous_handlers.items():
-            signal.signal(signum, handler)
         return 0 if saved and self._file_loss is None else 1
 
     def _open_session(self) -> None:
