@@ -36,6 +36,7 @@ from .config import DEFAULT_CONFIG_PATH, ProcdiagConfig, config_trust_problem
 from .core.util import GiB, MiB, storable_text
 from .mounts import unmounted_disk
 from .output import read_only_filesystem
+from .samplers.cgroup import list_units
 from .samplers.disk import _filesystem_uuids
 from .samplers.thermal import ThermalSampler
 
@@ -113,38 +114,62 @@ def _check_psi(proc_root: Path) -> _Outcome:
 
 @_doctor_check("cgroup_v2", "cgroup v2", what="cgroup v2 ")
 def _check_cgroup_v2(cgroup_root: Path) -> _Outcome:
-    """Check whether cgroup v2 unified tree is present."""
-    if (cgroup_root / "cgroup.controllers").exists():
+    """Check whether the cgroup v2 unified tree holds units to record."""
+    if not (cgroup_root / "cgroup.controllers").exists():
         return (
-            "ok",
-            "cgroup v2 統一ツリーが利用可能です — サービス視点の記録が有効です",
+            "degraded",
+            "cgroup v2 なし — サービス視点 (Tier2a) の記録はスキップされます",
         )
-    return "degraded", "cgroup v2 なし — サービス視点 (Tier2a) の記録はスキップされます"
+    if not list_units(cgroup_root):
+        return (
+            "degraded",
+            "cgroup v2 はありますが、記録するサービスが見えません (コンテナの中か、"
+            "systemd の無い環境) — サービス視点 (Tier2a) の記録は残りません",
+        )
+    return (
+        "ok",
+        "cgroup v2 統一ツリーが利用可能です — サービス視点の記録が有効です",
+    )
+
+
+def _io_readable() -> tuple[int, int]:
+    """How many processes' I/O counters can be read, and how many are refused.
+
+    A process that ends before it is read counts as neither.
+    """
+    readable = refused = 0
+    for proc in psutil.process_iter(["pid"]):
+        try:
+            proc.io_counters()
+            readable += 1
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            pass
+        except (psutil.AccessDenied, OSError):
+            refused += 1
+    return readable, refused
 
 
 @_doctor_check("root", "実行権限", what="権限", on_error="info")
 def _check_root() -> _Outcome:
-    """Report whether the process is running as root."""
-    if os.geteuid() == 0:
-        return "info", "root: 全プロセスの I/O・PSS を取得可能"
-    return "info", "非 root: 他ユーザープロセスの I/O・PSS は欠損として記録されます"
+    """Report whether the process runs as root, and as one that reads every process."""
+    if os.geteuid() != 0:
+        return "info", "非 root: 他ユーザープロセスの I/O・PSS は欠損として記録されます"
+    _, refused = _io_readable()
+    if refused:
+        return (
+            "info",
+            f"root ですが、{refused} 個のプロセスの I/O・PSS は読めず、欠損として記録"
+            "されます (コンテナなら --cap-add=SYS_PTRACE で CAP_SYS_PTRACE を付けると"
+            "読めることがあります)",
+        )
+    return "info", "root: 全プロセスの I/O・PSS を取得可能"
 
 
 @_doctor_check("io_counters", "プロセス I/O カウンタ", what="I/O カウンタ")
 def _check_io_counters() -> _Outcome:
     """Measure the io_counters read rate over every process."""
-    total = 0
-    success = 0
-    for proc in psutil.process_iter(["pid"]):
-        total += 1
-        try:
-            proc.io_counters()
-            success += 1
-        except (psutil.NoSuchProcess, psutil.ZombieProcess):
-            pass  # disappeared between list and access — neutral
-        except (psutil.AccessDenied, OSError):
-            pass  # cannot read this process's io counters
-
+    success, refused = _io_readable()
+    total = success + refused
     if total == 0:
         # No processes found at all — treat as ok (no data to be missing).
         return "ok", "走査対象プロセスがありません"
@@ -155,7 +180,7 @@ def _check_io_counters() -> _Outcome:
     miss_pct = round((1.0 - rate) * 100)
     return (
         "degraded",
-        f"I/O 欠損率 約 {miss_pct}% (読めないプロセス {total - success}/{total})"
+        f"I/O 欠損率 約 {miss_pct}% (読めないプロセス {refused}/{total})"
         " — IO-BOTTLENECK-01 の"
         " 確証度が下がります (cgroup 統計で部分代替)",
     )
@@ -180,9 +205,14 @@ def _check_journal() -> _Outcome:
             "カーネルログを読めます — KERNEL-ERROR-01 の記録と"
             " OOM-KILL-01 の確証度昇格が有効です",
         )
+    need = (
+        "journalctl が無いか、ホストのジャーナルが見えていません。コンテナの中など"
+        if os.geteuid() == 0
+        else "root または systemd-journal/adm グループが必要"
+    )
     return (
         "degraded",
-        "カーネルログを読めません (root または systemd-journal/adm グループが必要)"
+        f"カーネルログを読めません ({need})"
         " — KERNEL-ERROR-01 は記録されず、OOM-KILL-01 の確証度昇格も無効になります",
     )
 

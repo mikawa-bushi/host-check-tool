@@ -49,7 +49,7 @@ from .blockdev import counted_devices
 _COUNTERS = ("cpu", "io_r", "io_w")
 
 
-def _list_units(root: Path) -> dict[str, int]:
+def list_units(root: Path) -> dict[str, int]:
     """The paths below *root* of the units to record, each with its inode.
 
     Slices are searched, because systemd puts the instances of a template into
@@ -225,7 +225,7 @@ class CgroupSampler(Sampler):
         for ended ones would record all they ever used when they are back.
         """
         try:
-            units = _list_units(root)
+            units = list_units(root)
         except OSError:
             return list(self._units or ())
         if self._units is not None:
