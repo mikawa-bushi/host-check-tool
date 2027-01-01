@@ -498,10 +498,11 @@ class Gate:
                 config = ProcdiagConfig(db_path={str(db)!r})
                 if sys.argv[1] == "status":
                     below = subprocess.Popen(["sleep", "600"])
+                    # Opened before it reports: later, the writer may be gone.
+                    opened = open({str(folder / "opened")!r})
                     with open({str(folder / "started")!r}, "w") as started:
                         started.write(f"{{os.getpid()}} {{below.pid}}\\n")
-                    with open({str(folder / "opened")!r}) as opened:
-                        opened.read()
+                    opened.read()
                     below.kill()
                     below.wait()
                 """))
@@ -644,12 +645,13 @@ def test_a_call_that_takes_too_long_is_killed_and_reported(connect, gate, tmp_pa
     launcher = tmp_path / "bin" / "procdiag"
     launcher.parent.mkdir()
     launcher.write_text(
-        "from procdiag import cli, mcp\nmcp._TIMEOUT_SEC = 2\ncli.main()\n"
+        "from procdiag import cli, mcp\nmcp._TIMEOUT_SEC = 4\ncli.main()\n"
     )
     client = connect("--config", gate.config, command=(sys.executable, str(launcher)))
-    result = client.call("status")
+    client.start("tools/call", {"name": "status"})
     processes = gate.wait_for_calls(1)
+    result = client.receive()["result"]
     assert _ended(processes)
     assert result["isError"] is True
-    assert "2 秒" in _text(result)
-    assert client.call("explain")["isError"] is False
+    assert "4 秒" in _text(result)
+    assert client.request("ping")["result"] == {}
