@@ -153,19 +153,6 @@ class TestCgroupSamplerV2:
         assert batch.table == "cg_samples"
         assert len(batch.rows) > 0
 
-    def test_first_collect_soon_after_boot(self):
-        """Units are enumerated on the first collect even right after boot.
-
-        time.monotonic() counts from boot on Linux, so a recorder started by
-        systemd at boot sees values below the 5-minute enumeration TTL.
-        """
-        sampler, _ = self._sampler()
-        ctx = _make_ctx(cgroup_root=CGROUP_TREE)
-        sampler.setup(ctx)
-        with patch("procdiag.samplers.cgroup.time.monotonic", return_value=10.0):
-            batches = sampler.collect(ctx)
-        assert len(batches[0].rows) == 3  # cron, mysql, nginx
-
     def test_row_column_count(self):
         sampler, _ = self._sampler()
         ctx = _make_ctx(cgroup_root=CGROUP_TREE)
@@ -291,30 +278,115 @@ class TestCgroupSamplerV2:
         ids2 = {row[1] for row in b2[0].rows}
         assert ids1 == ids2, "cg_ids must be stable across collects"
 
-    def test_unit_cache_not_refreshed_immediately(self, tmp_path):
-        """Unit enumeration is cached: adding a unit mid-session is not visible."""
+    def _tree(self, tmp_path):
+        """A sampler on its own cgroup tree, and how to add a unit to it and
+        which units it records at each tick."""
         tree = tmp_path / "cgroup_tree"
         shutil.copytree(CGROUP_TREE, tree)
-        sampler, _ = self._sampler()
+        sampler, stub = self._sampler()
         ctx = _make_ctx(cgroup_root=tree)
         sampler.setup(ctx)
-        b1 = sampler.collect(ctx)
-        count1 = len(b1[0].rows)
 
-        # Create a new service directory (should NOT be visible yet — cache).
-        new_svc = tree / "system.slice" / "newtest.service"
-        new_svc.mkdir()
-        (new_svc / "cpu.stat").write_text("usage_usec 0\n")
-        (new_svc / "memory.current").write_text("0\n")
-        (new_svc / "pids.current").write_text("0\n")
+        def add(path: str, usage_usec: int = 0) -> Path:
+            unit = tree / path
+            unit.mkdir(parents=True, exist_ok=True)
+            (unit / "cpu.stat").write_text(f"usage_usec {usage_usec}\n")
+            return unit
 
-        b2 = sampler.collect(ctx)
-        count2 = len(b2[0].rows)
-        # Count should be the same because the cache TTL has not expired.
-        assert count2 == count1, (
-            "Unit cache should not refresh immediately; "
-            f"count1={count1}, count2={count2}"
+        def tick() -> dict[str, tuple]:
+            names = {}
+            [batch] = sampler.collect(ctx)
+            for row in batch.rows:
+                [name] = [n for n, cg_id in stub._map.items() if cg_id == row[1]]
+                names[name] = row
+            return names
+
+        return add, tick
+
+    def test_all_a_container_used_since_it_started_is_recorded(self, tmp_path):
+        """One that one tick saw alive is recorded too."""
+        add, tick = self._tree(tmp_path)
+        unit = "system.slice/docker-0123.scope"
+        tick()
+
+        directory = add(unit, usage_usec=1_000)
+        (directory / "io.stat").write_text("8:0 rbytes=70 wbytes=90\n")
+        first = tick()[unit]
+        add(unit, usage_usec=5_000)
+
+        assert (first[2], first[5], first[6]) == (1_000, 70, 90)
+        assert tick()[unit][2] == 4_000
+
+    def test_what_a_unit_used_before_the_recording_is_not_recorded(self, tmp_path):
+        add, tick = self._tree(tmp_path)
+        unit = "system.slice/nginx.service"
+        add(unit, usage_usec=9_000)
+
+        assert tick()[unit][2] is None
+
+    def test_a_failed_listing_does_not_restart_the_counters(self, tmp_path):
+        """EMFILE, for example.  The units of the last tick are still read."""
+        add, tick = self._tree(tmp_path)
+        unit = "system.slice/nginx.service"
+        add(unit, usage_usec=9_000)
+        tick()
+
+        add(unit, usage_usec=9_500)
+        with patch("os.scandir", side_effect=OSError(24, "Too many open files")):
+            failed = tick()[unit][2]
+        add(unit, usage_usec=9_700)
+
+        assert (failed, tick()[unit][2]) == (500, 200)
+
+    def test_an_ended_container_gets_no_more_rows(self, tmp_path):
+        add, tick = self._tree(tmp_path)
+        unit = "system.slice/docker-0123.scope"
+        directory = add(unit)
+        assert unit in tick()
+
+        shutil.rmtree(directory)
+
+        assert unit not in tick()
+
+    def test_a_unit_started_again_counts_from_zero(self, tmp_path):
+        add, tick = self._tree(tmp_path)
+        unit = "system.slice/backup.service"
+        directory = add(unit, usage_usec=8_000)
+        tick()
+        shutil.rmtree(directory)
+        tick()
+
+        add(unit, usage_usec=9_000)
+
+        assert tick()[unit][2] == 9_000
+
+    def test_a_unit_restarted_between_two_ticks_counts_from_zero(self, tmp_path):
+        add, tick = self._tree(tmp_path)
+        unit = "system.slice/backup.service"
+        directory = add(unit, usage_usec=8_000)
+        tick()
+        restarted = add("new", usage_usec=9_000)
+        shutil.rmtree(directory)
+        restarted.rename(directory)
+
+        assert tick()[unit][2] == 9_000
+
+    def test_units_in_nested_slices_are_recorded(self, tmp_path):
+        """systemd puts the instances of a template into a slice of their own."""
+        add, tick = self._tree(tmp_path)
+        add("system.slice/system-postgresql.slice/postgresql@16-main.service")
+        add("system.slice/system-a.slice/system-a-b.slice/a-b@1.service")
+        add("system.slice/containerd.service/kubelet.service")
+
+        recorded = tick()
+
+        assert (
+            "system.slice/system-postgresql.slice/postgresql@16-main.service"
+            in recorded
         )
+        assert "system.slice/system-a.slice/system-a-b.slice/a-b@1.service" in recorded
+        # Already counted in the unit that holds it.
+        assert "system.slice/containerd.service/kubelet.service" not in recorded
 
 
 class TestCgroupSamplerV1:

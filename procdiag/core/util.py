@@ -296,6 +296,11 @@ class CounterDelta:
             return None
         return max(0, value - prev)
 
+    def forget(self, key: Hashable) -> None:
+        """Drop the baseline of a counter that is gone; the next value starts over."""
+        self._prev.pop(key, None)
+        self._prev_each.pop(key, None)
+
     def update_each(
         self, key: Hashable, values: Mapping[Hashable, int]
     ) -> Optional[dict[Hashable, int]]:

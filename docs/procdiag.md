@@ -349,12 +349,17 @@ host-check-tool/
 
 ### Tier-2a — cgroup v2 サービス統計 (5 秒)
 
-`CgroupSampler` が `/sys/fs/cgroup/system.slice/*/` 下の `.service` / `.scope` 毎に:
+`CgroupSampler` が `/sys/fs/cgroup/system.slice/` と、その中の入れ子の slice (`getty@tty1.service` のような
+テンプレートのユニットは `system-getty.slice` に入る) にある `.service` / `.scope` 毎に:
 
 - `cpu.stat` から CPU 使用量 (マイクロ秒、増分)
 - `memory.current`, `memory.swap.current` からメモリ使用量
 - `io.stat` から I/O バイト数 (増分)。デバイスごとに増分を出してから足す。記録の途中で `io.stat` に現れたデバイスは 0 から数える (cgroup が作り直されると `io.stat` は空から始まる)。LVM・dm-crypt・md の上のデバイスは、下のデバイス (パーティションなら親のディスク) が同じ `io.stat` に載っているときだけ除き、ループデバイスは、ループでないデバイスが載っているときだけ除く。下が載っていないときは、その I/O を落とさずに足す
 - `pids.current` から PID 数
+
+ユニットの一覧は毎回取り直すので、数十秒で終わるコンテナも記録に残り、終わったユニットの行は増えない。
+記録の途中で始まったユニットと再起動したユニットの CPU・I/O は 0 から数える。最後の記録から終わるまでの分 (最大 5 秒) は残らない。
+増分は 2 回目の記録から出るので、2 回記録される前に終わったもの (既定で 5 秒から 10 秒より短いもの) の使用量は分からない。
 
 cgroup v2 が存在しない環境では自動的にスキップされ、demotion note が記録される。
 
