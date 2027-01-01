@@ -25,6 +25,7 @@ from ..core import (
     covers,
     register,
 )
+from ..core.util import local_minute
 from .episodes import MINUTE, sustained_minutes
 from .trend import Forecast, confidence_from_span, forecast_full
 
@@ -1120,6 +1121,10 @@ class DiskInodeRule(Rule):
 class FsReadOnlyRule(Rule):
     """Detect a filesystem that switched to read-only while recording.
 
+    A switch before the window counts too while the mount stays read-only to the
+    end of it: every row tells the state, the rows before the window tell since
+    when.  One that was writable again in the window is over.
+
     ext4/xfs remount themselves read-only (``errors=remount-ro``) when they
     hit an I/O or metadata error — every later write then fails although the
     disk is not full.  A rw→ro transition of one filesystem is reported as
@@ -1146,9 +1151,18 @@ class FsReadOnlyRule(Rule):
     ]
 
     def judged_subjects(self, store: "Storage", window: Window) -> Optional[set[str]]:
-        """The mounts whose read-only flag was recorded."""
+        """The mounts that were writable when last recorded.
+
+        One that is read-only without a finding may be meant to be so, or may
+        have switched before the recording began.
+        """
         rows = store.rows("disk_samples", since=window.start_ts, until=window.end_ts)
-        return {row["mountpoint"] for row in rows if row["read_only"] is not None}
+        last = {
+            row["mountpoint"]: row["read_only"]
+            for row in rows
+            if row["read_only"] is not None
+        }
+        return {mount for mount, read_only in last.items() if not read_only}
 
     def evaluate(self, store: "Storage", window: Window) -> list[Finding]:
         """Run FS-READONLY-01 against the observation window."""
@@ -1161,24 +1175,37 @@ class FsReadOnlyRule(Rule):
 
         findings: list[Finding] = []
         for mountpoint, series in flags.items():
-            switched_at = next(
-                (
-                    cur["ts"]
-                    for prev, cur in zip(series, series[1:])
-                    if not prev["read_only"]
-                    and cur["read_only"]
-                    and _same_size(prev["total"], cur["total"])
-                    and not _other_uuid(
-                        _column(prev, "fs_uuid"), _column(cur, "fs_uuid")
-                    )
-                ),
-                None,
-            )
             still_ro = bool(series[-1]["read_only"])
-            if switched_at is not None:
+            never_writable = all(r["read_only"] for r in series)
+            if never_writable:
+                earlier = store.rows(
+                    "disk_samples",
+                    until=window.start_ts,
+                    where="mountpoint = ? AND read_only IS NOT NULL",
+                    params=(mountpoint,),
+                )
+                series = _one_filesystem([*earlier, *series])
+            switches = [
+                cur["ts"]
+                for prev, cur in zip(series, series[1:])
+                if not prev["read_only"]
+                and cur["read_only"]
+                and _same_size(prev["total"], cur["total"])
+                and not _other_uuid(_column(prev, "fs_uuid"), _column(cur, "fs_uuid"))
+            ]
+            switched_at = None
+            if switches:
                 severity, confidence = Severity.CRITICAL, Confidence.HIGH
-                summary = f"{mountpoint}: 記録中に読み取り専用へ切り替わりました"
-            elif still_ro and all(r["read_only"] for r in series) and mountpoint == "/":
+                if never_writable:
+                    switched_at = switches[-1]
+                    summary = (
+                        f"{mountpoint}: {local_minute(switched_at)} に読み取り専用へ"
+                        "切り替わり、そのままです"
+                    )
+                else:
+                    switched_at = switches[0]
+                    summary = f"{mountpoint}: 記録中に読み取り専用へ切り替わりました"
+            elif never_writable and mountpoint == "/":
                 severity, confidence = Severity.WARNING, Confidence.MEDIUM
                 summary = "/: ルートファイルシステムが読み取り専用で稼働しています"
             else:

@@ -748,8 +748,8 @@ def _plain_state(
         return Unknown(
             Why.SUBJECT_NOT_OBSERVED,
             f"{side.name.label}の期間では {'、'.join(unjudged)} を判定できていません"
-            " (外したディスク、記録の対象から外したフォルダ、読めない・走査が終わらない"
-            f"フォルダなど)。検出が無くても{_NOT_SAID[side.name]}",
+            " (外したディスク、読み取り専用のままのディスク、記録の対象から外したフォルダ、"
+            f"読めない・走査が終わらないフォルダなど)。検出が無くても{_NOT_SAID[side.name]}",
         )
     # A problem that comes a few times a day can miss a shorter period by
     # chance, so no finding there says nothing against the other period's;
