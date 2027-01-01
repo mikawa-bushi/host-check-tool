@@ -85,6 +85,7 @@ class _Family(NamedTuple):
     parent: int
     faults: int  # minor page faults, its own and those of the children it waited for
     children_faults: int  # those of the children it waited for
+    started: int = 0  # in ticks since boot, 0 = not read yet
     stack_start: int = 0  # 0 = hidden: another user's process
 
 
@@ -127,6 +128,7 @@ def _read_family(stat: str) -> Optional[_Family]:
             parent=int(fields[1]),
             faults=int(fields[7]) + children_faults,
             children_faults=children_faults,
+            started=int(fields[19]),
             stack_start=int(fields[25]),
         )
     return None
@@ -248,8 +250,6 @@ class ProcessSampler(Sampler):
         # PID -> (proc_id, the program it runs).  The name and the command line
         # are read only when one of the two is new: every tick would cost ~1/3
         # of the scan (M8 measurement).
-        # PID reuse within one 10s tick window is accepted, same as the
-        # cpu_percent diff baseline.
         self._identity: dict[int, tuple[int, _Image]] = {}
         # PIDs whose io_counters raised AccessDenied: privileges don't change
         # over a process lifetime, so skip the failing read (and its exception
@@ -300,6 +300,11 @@ class ProcessSampler(Sampler):
                     boot_time=boot_time,
                 )
                 family = _read_family(f"{proc_root}/{pid}/stat")
+                if self._pid_reused(pid, family):
+                    # What was read is a difference from the process before it.
+                    # The next scan finds this one as a new PID.
+                    self._forget(pid)
+                    continue
                 image = _Image(reading.code_size, family.stack_start if family else 0)
                 if identity is None or identity[1].replaced_by(image):
                     proc_id = self._register(pid, proc, image, ts, ctx)
@@ -393,6 +398,12 @@ class ProcessSampler(Sampler):
         for pid in list(self._pid_cache):
             if pid not in live_pids:
                 self._forget(pid)
+
+    def _pid_reused(self, pid: int, now: Optional[_Family]) -> bool:
+        """Whether *pid* was given to another process since its last scan."""
+        seen = self._seen.get(pid)
+        before = seen.family.started if seen and seen.family else 0
+        return now is not None and before not in (0, now.started)
 
     def _forget(self, pid: int) -> None:
         """Drop every per-PID cache entry for a process that is gone."""
