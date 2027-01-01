@@ -45,11 +45,18 @@ cat > "$OUT/install.sh" <<'INSTALL'
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 if [ "${1:-}" = "--system" ]; then
-    python3 -m pip install --no-index --find-links "$HERE" host-check-tool
+    PY=python3
 else
     python3 -m venv "$HOME/procdiag-venv"
-    "$HOME/procdiag-venv/bin/pip" install --no-index --find-links "$HERE" host-check-tool
-    echo "installed: $HOME/procdiag-venv/bin/procdiag"
+    PY="$HOME/procdiag-venv/bin/python"
+fi
+# The wheel itself, not the package name: pip calls any installed version good
+# enough.  The second step replaces a build with the same version number too.
+"$PY" -m pip install --no-index --find-links "$HERE" "$HERE"/host_check_tool-*.whl
+"$PY" -m pip install -q --no-index --no-deps --force-reinstall "$HERE"/host_check_tool-*.whl
+if [ "${1:-}" != "--system" ]; then
+    VERSION="$("$HOME/procdiag-venv/bin/procdiag" --version)"
+    echo "installed: $HOME/procdiag-venv/bin/procdiag ($VERSION)"
 fi
 INSTALL
 chmod +x "$OUT/install.sh"

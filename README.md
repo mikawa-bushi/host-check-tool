@@ -113,8 +113,6 @@ DB の場所 (`db_path`) と保持期間などを設定ファイルから解決�
 (データは入っていない)。記録が止まるときに読むコマンドが DB を開いていたときは、`-wal` に記録のデータが残る
 (DB 本体だけでは表が無いこともある)。`status` / `check` は DB と `-wal` を合わせて読むので全部読めるが、
 DB を別の場所へ写すときは `-wal` と `-shm` も一緒に写す。次に `record` を始めると、DB に取り込まれて消える。
-また、DB をシンボリックリンクの綴りで指定すると、本物の DB のそばの `-wal` を読む前の確認で見つけられず、
-記録が異常終了して残した `-wal` を、読み手が回復して消すことがある (回復した内容は DB に残る)。
 
 `--config` を省くと、カレントフォルダの `config.py` を読む。ただし、他のユーザーが書き換えられるファイル
 (自分と root 以外の所有、誰でも書き込める、誰でも書き込めるフォルダにあって sticky ビットが無い) は実行せず、
@@ -257,10 +255,11 @@ DB のフォルダが無いだけなら、フォルダを作って記録する�
 出力ファイルは書き終えてディスクに同期してから置くので、途中で失敗しても壊れたファイルは残らず、電源が落ちても空のファイルにならない。
 
 記録を止めた後の DB は、書き込めないフォルダ (root が記録した DB・読み取り専用の USB) にあっても `check` / `status` / `export` / `bundle` で読める。
+ディスクが満杯でも同じように読める (`bundle` は、一時フォルダと出力先に空きのあるディスクを `TMPDIR` と `--out` で指定する)。
 記録が動いている間も、DB と `-wal` / `-shm` を読めれば、書き込めないフォルダの DB を別のユーザーで読める。
 記録が `-wal` にデータを残したまま止まり、`-shm` も無い DB (異常終了のあと持ち出した DB など) だけは、
-DB のあるフォルダに書き込めないと「DB を使えません」で終了コード 4 になる。書き込めるユーザーで実行するか、
-DB を `-wal` ごと書き込めるフォルダへ写す。
+DB のあるフォルダに書き込めないか空きが無いと、古い内容を見せずに終了コード 4 になる。書き込めるユーザーで実行するか、
+DB を `-wal` ごと、書き込めて空きのあるフォルダへ写す。
 `procdiag export | head` のように読み手が先に閉じたときは、何も表示せず `141` (シェルが SIGPIPE で終えたときの値) で終わる。
 標準出力の書き込み先のディスクが満杯のときなど、出力を書けなかったときは、「エラー: 標準出力に書き込めません」と 1 行で示して `4` で終わる。
 `--format json` は、標準出力の文字コードが UTF-8 でないとき (EUC-JP のロケールなど) は、ASCII 以外の文字を `\uXXXX` で書く。
@@ -268,8 +267,11 @@ DB を `-wal` ごと書き込めるフォルダへ写す。
 ## systemd 運用
 
 ```bash
+# 設定と記録の置き場をホームフォルダに作る (sudo は付けない)
+procdiag init ~/procdiag
+
 # ユーザー systemd として配置
-procdiag service install --config /etc/procdiag/config.py
+procdiag service install --config ~/procdiag/config.py
 
 # 有効化
 systemctl --user daemon-reload
@@ -279,9 +281,12 @@ systemctl --user enable --now procdiag-record.service
 sudo loginctl enable-linger $USER
 ```
 
+`sudo` で作ったフォルダ (`/etc/procdiag` など) は root のもので、user ユニットはそこに記録できない。
+
 system ユニット (root) として配置する場合:
 
 ```bash
+sudo "$(command -v procdiag)" init /etc/procdiag
 procdiag service print --system --config /etc/procdiag/config.py | sudo tee /etc/systemd/system/procdiag-record.service
 ```
 
@@ -291,6 +296,9 @@ procdiag service print --system --config /etc/procdiag/config.py | sudo tee /etc
 `--config` も `--db` も付けない system ユニットは、`/var/lib/procdiag/procdiag.db` に記録する
 (フォルダは systemd が `StateDirectory=` で作る)。読むときは `procdiag status --db /var/lib/procdiag/procdiag.db` とする。
 user ユニットは `--config` を付ける運用を勧める。付けないとホームフォルダの `config.py` と `./procdiag.db` を使う。
+
+ユニットの CPU の上限は CPU 1 個の 25% (`CPUQuota=25%`) である。ふだんの平均は 1% を目安に自動で抑える。
+0.7.0 までのユニットの `CPUQuota=2%` は、プロセスの多いホストで 1 秒ごとの記録を止めるので、ユニットを作り直す。
 
 `procdiag record` が終了コード `4` (設定ファイルの誤り・オプションの誤り・DB として使えないファイル: ディレクトリ、
 壊れた DB、新しい版の DB、他のソフトの SQLite ファイル) で終わったときは、再起動しても直らないので、ユニットは再起動しない (`RestartPreventExitStatus=4`)。

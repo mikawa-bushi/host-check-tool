@@ -78,7 +78,8 @@ def test_files_of_a_running_recorder_stay_and_it_keeps_writing(db):
     assert _names(db.parent) == ["synth.db"]
 
 
-def test_a_wal_holding_data_is_left_alone(db, tmp_path):
+@pytest.mark.parametrize("through_link", [False, True])
+def test_a_wal_holding_data_is_left_alone(db, tmp_path, through_link):
     recorder = Storage(db)
     recorder.set_meta("probe", "late")
     recorder.conn.commit()
@@ -89,8 +90,12 @@ def test_a_wal_holding_data_is_left_alone(db, tmp_path):
     recorder.close()
     wal_size = (crashed / "synth.db-wal").stat().st_size
     assert wal_size > 0
+    given = crashed / "synth.db"
+    if through_link:
+        given = tmp_path / "link.db"
+        given.symlink_to(crashed / "synth.db")
 
-    result = CliRunner().invoke(cli, ["status", "--db", str(crashed / "synth.db")])
+    result = CliRunner().invoke(cli, ["status", "--db", str(given)])
 
     assert result.exit_code == 0, result.output
     assert (crashed / "synth.db-wal").stat().st_size == wal_size

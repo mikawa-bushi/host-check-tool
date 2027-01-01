@@ -31,11 +31,19 @@ OS や CPU は導入先と違っていても構いません。
 ```bash
 tar xzf procdiag-wheelhouse-py3.10-x86_64.tar.gz
 ./procdiag-wheelhouse-py3.10-x86_64/install.sh
-# → ~/procdiag-venv/bin/procdiag
+# → installed: /home/you/procdiag-venv/bin/procdiag (procdiag, version X.Y.Z)
 ```
 
 `install.sh` は既定で `~/procdiag-venv` に仮想環境を作って導入します
 (システムの Python を汚しません)。システムの環境に入れる場合は `install.sh --system`。
+
+新しい版に上げるときも、新しい wheelhouse で同じように `install.sh` を実行します。いまの版がどれでも、
+wheelhouse に入っている版に入れ替わり、最後にその版が表示されます (0.7.0 までの wheelhouse の `install.sh` は、
+古い版が入っていると入れ替えませんでした)。常駐の記録を動かしているときは、入れ替えたあとに再起動します。
+
+```bash
+systemctl --user restart procdiag-record.service   # system ユニットなら sudo systemctl restart
+```
 
 導入後は README の Quick Start と同じ手順で使えます。まずは記録なしで
 

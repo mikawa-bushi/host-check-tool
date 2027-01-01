@@ -177,7 +177,7 @@ io:     some avg10 > 30.0
   1. Tier 2bの間隔を1.5倍に拡大(上限60秒)
   2. 減速イベントをDBに記録(レポートに明記)
   3. 予算内に戻って10分経過したら段階的に復元
-- `install-service` 生成のsystemdユニットに `CPUQuota=2%` を設定し、カーネル側でも強制(二重の安全網)
+- `install-service` 生成のsystemdユニットに `CPUQuota=25%` と `CPUQuotaPeriodSec=1s` を設定し、カーネル側でも強制(二重の安全網。1 回のプロセス走査が使う CPU 時間より小さくすると、走査のたびに Tier 1 の記録が止まる)
 
 ---
 

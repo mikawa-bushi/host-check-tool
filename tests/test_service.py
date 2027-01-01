@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,25 @@ def _no_installed_procdiag(monkeypatch):
 
 def _value(args: list[str], option: str) -> str:
     return args[args.index(option) + 1]
+
+
+# CPU time of one process scan with 947 processes on a Core i7-14700 (the first
+# scan of a recording, the dearest).  A scan runs in one go in the recording loop.
+SCAN_CPU_SECONDS = 0.14
+
+
+@pytest.mark.parametrize("options", [[], ["--system"]])
+def test_the_cpu_limit_does_not_stop_the_recorder_during_a_scan(options):
+    """A scan that uses up the quota stops the one-second samples with it."""
+    unit = _print(*options)
+    (quota,) = _field(unit, "CPUQuota")
+    (period,) = _field(unit, "CPUQuotaPeriodSec")
+    share = float(quota.removesuffix("%")) / 100
+    seconds = float(period.removesuffix("s"))
+
+    assert share * seconds >= SCAN_CPU_SECONDS
+    assert seconds <= 1.0, "systemd takes no longer period"
+    assert share <= 0.5, "a runaway recorder must leave the host most of a core"
 
 
 def test_a_path_that_is_not_utf8_is_written_as_escapes(tmp_path):
@@ -395,3 +415,86 @@ def test_install_hint_for_a_system_unit_keeps_the_options(tmp_path, monkeypatch)
     assert _value(words, "--config") == str(work.resolve() / "config.py")
     assert _value(words, "--duration") == "1h"
     assert "--system" in words
+
+
+def _script(folder: Path, body: str) -> Path:
+    folder.mkdir()
+    path = folder / "procdiag"
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_the_unit_runs_the_procdiag_that_wrote_it(tmp_path):
+    """Another one may come first on PATH: an older version, left behind."""
+    root = Path(__file__).resolve().parent.parent
+    other = _script(tmp_path / "other", "#!/bin/sh\necho 0.1.0\n")
+    used = _script(
+        tmp_path / "venv",
+        f"#!{sys.executable}\nfrom procdiag.cli import main\nmain()\n",
+    )
+    env = {
+        "PATH": f"{other.parent}:/usr/bin:/bin",
+        "PYTHONPATH": str(root),
+        "HOME": str(tmp_path / "home"),
+    }
+
+    def run(*args):
+        done = subprocess.run(
+            ["venv/procdiag", "service", *args],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    assert exec_args(run("print"))[:2] == [str(used), "record"]
+    hint = next(ln for ln in run("install").splitlines() if "--system" in ln)
+    installed = tmp_path / "home/.config/systemd/user/procdiag-record.service"
+    assert exec_args(installed.read_text(encoding="utf-8"))[0] == str(used)
+    assert shlex.split(hint)[0] == str(used)
+
+
+def test_the_readme_steps_for_a_user_unit_make_one_that_records(tmp_path):
+    """A folder made with sudo belongs to root, and a user unit cannot record there."""
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    steps = readme.split("## systemd 運用")[1].split("```bash\n")[1].split("```")[0]
+    commands = [ln for ln in steps.splitlines() if ln.startswith("procdiag ")]
+    script = _script(
+        tmp_path / "bin",
+        f"#!{sys.executable}\nfrom procdiag.cli import main\nmain()\n",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        "PATH": f"{script.parent}:/usr/bin:/bin",
+        "PYTHONPATH": str(root),
+        "HOME": str(home),
+    }
+
+    done = subprocess.run(
+        ["sh", "-ec", "\n".join(commands)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    unit = home / ".config/systemd/user/procdiag-record.service"
+    args = exec_args(unit.read_text(encoding="utf-8"))
+    done = subprocess.run(
+        [*args, "--duration", "1s"],
+        cwd=home,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert (home / "procdiag" / "data" / "procdiag.db").is_file()

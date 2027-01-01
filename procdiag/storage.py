@@ -601,7 +601,16 @@ _WAL_SUFFIXES = ("-wal", "-shm")
 
 def wal_files_exist(path: Path) -> bool:
     """Whether a ``-wal`` or ``-shm`` file lies beside the DB at *path*."""
+    path = path.resolve()
     return any(os.path.exists(f"{path}{suffix}") for suffix in _WAL_SUFFIXES)
+
+
+def wal_holds_data(path: Path) -> bool:
+    """Whether the DB at *path* alone lacks the newest records: they are in ``-wal``."""
+    try:
+        return os.stat(f"{path.resolve()}-wal").st_size > 0
+    except FileNotFoundError:
+        return False
 
 
 def drop_idle_wal_files(path: Path) -> None:
@@ -613,13 +622,23 @@ def drop_idle_wal_files(path: Path) -> None:
     lets SQLite do the deleting, and it leaves the files alone while a recorder
     has the DB open.  Call it only when the files did not exist before the read:
     a ``-wal`` that holds data is the recording's and is never touched.
+
+    The exclusive lock makes it work on a full disk too, where the ``-shm`` an
+    ordinary connection needs cannot be written.  SQLite then deletes only the
+    ``-wal``.  While the lock is held nobody else has the DB open, which is when
+    SQLite itself deletes a ``-shm``.
     """
+    path = path.resolve()
     try:
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)
+        conn = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)
     except sqlite3.Error:
         return
     try:
+        conn.execute("PRAGMA locking_mode=EXCLUSIVE")
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        if not wal_holds_data(path):
+            with suppress(OSError):
+                os.unlink(f"{path}-shm")
     except sqlite3.Error:
         pass
     finally:
@@ -652,15 +671,20 @@ def _stored_version(conn: sqlite3.Connection) -> Optional[int]:
         raise StorageVersionError(_NOT_PROCDIAG_DB) from None
 
 
+# What SQLite says when it cannot make the ``-shm`` file: no permission or a
+# read-only mount, a full disk, no inode left.
+_NO_SHM_ERRORS = ("readonly", "disk I/O error", "unable to open")
+
+
 def connect_read_only(path: Path) -> sqlite3.Connection:
-    """Open the DB at *path* read-only, also from a directory the reader cannot write.
+    """Open the DB at *path* read-only, also where no file can be created beside it.
 
     Reading a WAL database with ``mode=ro`` still creates a ``-shm`` file beside
-    it, which fails ("attempt to write a readonly database") when the reader
-    cannot write that directory: a recording made by root, a read-only mount.
-    With no ``-wal`` data waiting, no recorder has the file open, so
-    ``immutable=1`` reads the main file as it is.  A ``-wal`` that still holds
-    data is never skipped, because that would silently drop the latest samples.
+    it, which fails when the reader cannot write that directory (a recording made
+    by root, a read-only mount) or the disk is full.  With no ``-wal`` data
+    waiting, no recorder has the file open, so ``immutable=1`` reads the main file
+    as it is.  A ``-wal`` that still holds data is never skipped, because that
+    would silently drop the latest samples.
     """
     uri = path.resolve().as_uri()
     conn = sqlite3.connect(uri + "?mode=ro", uri=True)
@@ -669,12 +693,25 @@ def connect_read_only(path: Path) -> sqlite3.Connection:
         return conn
     except sqlite3.DatabaseError as exc:
         conn.close()
-        wal = f"{path}-wal"
-        if "readonly" not in str(exc) or (
-            os.path.exists(wal) and os.stat(wal).st_size > 0
-        ):
+        if wal_holds_data(path) or not any(e in str(exc) for e in _NO_SHM_ERRORS):
             raise
     return sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True)
+
+
+def _no_room_to_sort(path: Path) -> bool:
+    """Whether the temporary files of a large sort may not fit on their disk.
+
+    That is often the full disk the DB at *path* was recorded on.  Sorting in
+    memory instead is for that case only: 16 million process samples (48 hours of
+    950 processes, a DB of about 1.3 GB) took 770 MB of memory, or a temporary
+    file of less than 150 MB.
+    """
+    # The folders SQLite tries, in its order.
+    given = (os.environ.get("SQLITE_TMPDIR"), os.environ.get("TMPDIR"))
+    for folder in (*given, "/var/tmp", "/usr/tmp", "/tmp", "."):
+        if folder and os.path.isdir(folder) and os.access(folder, os.W_OK | os.X_OK):
+            return shutil.disk_usage(folder).free < path.stat().st_size / 4
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -796,6 +833,8 @@ class Storage:
             # on a DB that is not already WAL, e.g. a copy made by another
             # tool); a WAL DB is read in WAL mode regardless.
             self.conn.execute("PRAGMA synchronous=NORMAL")
+            if _no_room_to_sort(self.path):
+                self.conn.execute("PRAGMA temp_store=MEMORY")
             self._check_read_only_version()
             return
 

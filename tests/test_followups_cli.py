@@ -44,6 +44,19 @@ def _closed_stdout(*args: object) -> subprocess.CompletedProcess:
     )
 
 
+# click 8.1.0 to 8.1.3 write without asking whether there is a stream.
+_OLD_CLICK = """
+import sys, click, click.core
+def echo(message=None, file=None, nl=True, err=False, color=None):
+    file = file or (sys.stderr if err else sys.stdout)
+    file.write(str(message or "") + "\\n" * nl)
+    file.flush()
+click.echo = click.core.echo = echo
+from procdiag.cli import main
+main()
+"""
+
+
 class TestExplain:
     def test_an_unknown_name_is_a_usage_error(self):
         result = CliRunner().invoke(cli, ["explain", "bogus"])
@@ -92,6 +105,23 @@ class TestAClosedStdout:
 
         assert "Traceback" not in done.stderr, done.stderr
         assert done.returncode in (0, 1, 2, 3), done.stderr
+
+    @pytest.mark.parametrize("closed", [">&-", "2>&-", ">&- 2>&-"])
+    @pytest.mark.parametrize(
+        "args, code", [(["explain"], 0), (["--help"], 0), (["explain", "bogus"], 4)]
+    )
+    def test_an_old_click_ends_with_the_same_exit_code(self, args, code, closed):
+        command = [sys.executable, "-c", _OLD_CLICK, *args]
+        done = subprocess.run(
+            ["sh", "-c", f'exec "$@" {closed}', "sh", *command],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+
+        assert done.returncode == code, done.stderr
+        assert "Traceback" not in done.stderr
 
     def test_snapshot_does_not_crash_on_the_colour_check(self):
         done = _closed_stdout("snapshot")
