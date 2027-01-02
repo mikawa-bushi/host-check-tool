@@ -746,7 +746,12 @@ class TestFindingsNameTheProcess:
         [
             "/usr/bin/python3 --config=/etc/plc/uploader.py",
             "/usr/bin/python3 /opt/plc/uploader2.py",
-            "/usr/bin/python3 uploader.py",
+            "/usr/bin/python3 uploader2.py",
+            "/usr/bin/python3 -m uploader.py",
+            "/usr/bin/python3 -c uploader.py",
+            "/usr/bin/python3 user@uploader.py",
+            "/usr/bin/recorder uploader.py",
+            "/usr/bin/python3 recorder uploader.py",
             "/usr/bin/python3 scp://plc@10.0.0.5/opt/uploader.py",
             "/usr/bin/python3 https://example.com/uploader.py",
             "/usr/bin/python3 /srv/plc@example.com/uploader.py",
@@ -754,7 +759,6 @@ class TestFindingsNameTheProcess:
             "/usr/bin/python3 -" + "v" * 161 + " /opt/plc/uploader.py",
             "/usr/bin/python3 -m plc.recorder --config /etc/plc/uploader.py",
             "/usr/bin/python3 /usr/bin/recorder --config /etc/plc/uploader.py",
-            "/usr/bin/python3 main.py /etc/plc/uploader.py",
         ],
     )
     def test_no_script_name_unless_it_is_a_plain_script_path(self, tmp_path, cmdline):
@@ -773,6 +777,9 @@ class TestFindingsNameTheProcess:
             "/usr/bin/python3 -X dev /opt/plc/uploader.py /etc/plc/other.py",
             "uv run /opt/plc/uploader.py",
             "java -cp /opt/lib -jar /opt/plc/uploader.py",
+            "/usr/bin/python3 uploader.py",
+            "python3.12 -u uploader.py --config main.py",
+            "python3 uploader.py /etc/plc/other.py",
         ],
     )
     def test_the_script_a_command_starts_is_shown(self, tmp_path, cmdline):

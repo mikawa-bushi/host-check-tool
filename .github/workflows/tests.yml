@@ -27,8 +27,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # A hung test would otherwise run up to the 6 h job limit.
-    timeout-minutes: 10
+    # A hung test would otherwise run up to the 6 h job limit.  The suite takes
+    # 6 to 10 minutes, depending on the runner.
+    timeout-minutes: 20
     name: pytest (Python ${{ matrix.python-version }})
     strategy:
       fail-fast: false

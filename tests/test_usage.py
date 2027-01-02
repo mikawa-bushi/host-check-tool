@@ -238,11 +238,14 @@ def test_cpu_that_no_program_explains_is_said(record):
     assert "短いプロセス" in _line(_run(record.close()).stdout, "ホスト全体 2.00コア")
 
 
-def test_a_script_is_told_from_another_of_the_same_interpreter(record):
+@pytest.mark.parametrize("folder", ["/srv/", ""])
+def test_a_script_is_told_from_another_of_the_same_interpreter(record, folder):
     times = _every(10, "09:00", "09:10")
     record.host(times, 50.0)
-    record.process(times, "python3", 1, 90.0, _MB, args="/srv/train.py --key hunter2")
-    record.process(times, "python3", 2, 10.0, _MB, args="/srv/web.py")
+    record.process(
+        times, "python3", 1, 90.0, _MB, args=f"{folder}train.py --key hunter2"
+    )
+    record.process(times, "python3", 2, 10.0, _MB, args=f"{folder}web.py")
     text = _run(record.close()).stdout
     assert "python3 train.py" in text and "python3 web.py" in text
     assert "hunter2" not in text
